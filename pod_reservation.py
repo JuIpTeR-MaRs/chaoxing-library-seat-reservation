@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from utils import reserve
+from reserve_segments import clock_offset
 
 BASE = "https://reserve.chaoxing.com"
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -19,6 +20,15 @@ POD_IDS = SINGLE_IDS | MULTI_IDS
 MULTI_STARTS = ("08:20", "10:00", "12:20", "14:30", "16:10", "18:30", "20:10")
 
 WEEKDAYS = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+
+
+class PodRejected(RuntimeError):
+    """Explicit business rejection returned by the reservation service."""
+
+
+def pod_log(event, **fields):
+    print(json.dumps(dict(pod=event, at=dt.datetime.now(TZ).isoformat(), **fields),
+                     ensure_ascii=False), flush=True)
 
 
 def validate_schedule(settings):
@@ -97,16 +107,26 @@ class PodClient:
         self.enc = match.group(1)
 
     def request(self, path, data=None, post=False):
-        response = (self.session.post(BASE + "/data/apps/reserve/" + path, data=data) if post else
-                    self.session.get(BASE + "/data/apps/reserve/" + path, params=data))
-        response.raise_for_status()
+        started = time.monotonic()
+        fields = dict(path=path, method="POST" if post else "GET")
         try:
-            result = json.loads(response.content.decode("utf-8"))
-        except (ValueError, UnicodeError) as error:
-            raise RuntimeError("静音舱接口未返回 JSON，登录可能失效。") from error
-        if not result.get("success"):
-            raise RuntimeError(result.get("msg") or "静音舱请求失败。")
-        return result.get("data") or {}
+            response = (self.session.post(BASE + "/data/apps/reserve/" + path, data=data) if post else
+                        self.session.get(BASE + "/data/apps/reserve/" + path, params=data))
+            fields["http_status"] = response.status_code
+            response.raise_for_status()
+            try:
+                result = json.loads(response.content.decode("utf-8"))
+            except (ValueError, UnicodeError) as error:
+                raise RuntimeError("静音舱接口未返回 JSON，登录可能失效。") from error
+            fields.update(success=result.get("success"), message=result.get("msg"))
+            if not result.get("success"):
+                raise PodRejected(result.get("msg") or "静音舱请求失败。")
+            return result.get("data") or {}
+        except Exception as error:
+            fields["error"] = type(error).__name__
+            raise
+        finally:
+            pod_log("http", elapsed_ms=round((time.monotonic()-started)*1000), **fields)
 
     def params(self, **extra):
         return dict(reserveId=self.reserve_id, reserveIdEnc=self.enc, fidEnc=self.fid, **extra)
@@ -171,23 +191,61 @@ class PodClient:
 
     def matching(self, item_id, day, start, end):
         begin, finish = date_bounds(day, start, end)
-        return [r for r in self.records() if str(r.get("itemId")) == str(item_id)
+        records = [r for r in self.records() if str(r.get("itemId")) == str(item_id)
                 and r.get("starttime") == int(begin.timestamp()*1000)
                 and r.get("endtime") == int(finish.timestamp()*1000)
                 and r.get("isCancel", 0) == 0 and r.get("status") not in (7, 8)]
+        pod_log("matching", date=day, item_id=str(item_id), start=start, end=end,
+                result="confirmed" if records else "missing", count=len(records))
+        return records
+
+    def submit_verified(self, data, item_id, day, start, end):
+        # Only an explicit unopened rejection permits another write. Unknown
+        # outcomes and failed record reads must never trigger a second submit.
+        for attempt in range(11):
+            error = None
+            try:
+                self.request("multiple/submit", data, post=True)
+            except Exception as exc:
+                error = exc
+            unopened = (isinstance(error, PodRejected)
+                        and str(error) == "当前预约时间段未开放，请重新选择")
+            verified_missing = True
+            for delay in ((0,) if unopened else (0, 1, 2)):
+                time.sleep(delay)
+                try:
+                    matched = self.matching(item_id, day, start, end)
+                    pod_log("verification", attempt=attempt + 1, delay=delay,
+                            result="confirmed" if matched else "missing")
+                    if matched:
+                        return
+                except Exception as exc:
+                    verified_missing = False
+                    pod_log("verification", result="unavailable", error=type(exc).__name__)
+            if unopened and verified_missing and attempt < 10:
+                pod_log("retry", attempt=attempt + 1, delay=1, reason=str(error))
+                time.sleep(1)
+                # Check again after waiting, immediately before the next write.
+                if self.matching(item_id, day, start, end):
+                    return
+                continue
+            raise RuntimeError("提交后未能核实预约结果，请在学习通核对，勿重复提交。"
+                               + ((" 原因：" + str(error)) if error else ""))
 
     def book(self, settings, day, team_booking=None):
         start, end, reason = validate_plan(settings)
         target = dt.date.fromisoformat(day)
-        now = dt.datetime.now(TZ)
+        now = dt.datetime.now(TZ) - dt.timedelta(seconds=getattr(self, "clock_offset", 0.0))
         if target not in (now.date(), now.date() + dt.timedelta(days=1)):
             raise ValueError("仅支持今天或明天的静音舱预约。")
         if target > now.date() and now.time().replace(tzinfo=None) < dt.time(22):
             raise ValueError("次日预约尚未开放，请在今天 22:00 后提交。")
         item_id = str(settings["itemId"])
+        pod_log("plan", date=day, item_id=item_id, start=start, end=end)
         if self.matching(item_id, day, start, end):
             return "已有相同时段预约（已核对），未重复提交。"
         slot = next((x for x in self.slots(item_id, day) if x["start"] == start and x["end"] == end), None)
+        pod_log("slot", date=day, item_id=item_id, start=start, end=end, slot=slot)
         if not slot or not slot["free"]:
             raise RuntimeError("该时段不开放、已满或已过期。")
         if item_id in MULTI_IDS:
@@ -205,21 +263,9 @@ class PodClient:
                              "timeModel": 1, "reserveNum": 1, "administrator": "false"}, post=True)
         if check.get("reserveNum", 1) < 1:
             raise RuntimeError("学校校验返回无可预约名额。")
-        error = None
-        try:
-            self.request("multiple/submit", data, post=True)
-        except Exception as exc:
-            error = exc
-        # Never blindly retry an ambiguous submission: the server may have
-        # committed it before the response was lost.
-        for delay in (0, 1, 2):
-            time.sleep(delay)
-            try:
-                if self.matching(item_id, day, start, end):
-                    return f"预约成功（已核对）：{day} {start}–{end}。"
-            except Exception:
-                pass
-        raise RuntimeError(f"提交后未能核实预约结果，请在学习通核对，勿重复提交。{(' 原因：' + str(error)) if error else ''}")
+        pod_log("submitting", date=day, item_id=item_id, start=start, end=end)
+        self.submit_verified(data, item_id, day, start, end)
+        return f"预约成功（已核对）：{day} {start}–{end}。"
 
 
 def main():
@@ -253,7 +299,12 @@ def main():
     opening = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if now < opening - dt.timedelta(minutes=2) or now > opening + dt.timedelta(minutes=5):
         raise RuntimeError(f"不在 {at} 定时运行窗口内，已停止，避免预约错误日期。")
+    pod_log("scheduled", account=args.account, date=str(target), item_id=str(settings["itemId"]),
+            start=start, end=end, opening=opening.isoformat())
     client = PodClient(user["username"], user["password"], settings.get("url", DEFAULT_URL))
+    client.clock_offset = clock_offset()
+    opening += dt.timedelta(seconds=client.clock_offset)
+    pod_log("clock_sync", offset_seconds=client.clock_offset, opening=opening.isoformat())
     while dt.datetime.now(TZ) < opening:
         time.sleep(min(.2, max(0, (opening-dt.datetime.now(TZ)).total_seconds())))
     from pod_team import book_with_accounts

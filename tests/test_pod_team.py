@@ -119,6 +119,7 @@ class TeamTests(unittest.TestCase):
 
     def test_submit_timeout_verifies_success_and_journal_blocks_retry(self):
         client, partner = mock.Mock(), mock.Mock()
+        client.submit_verified.side_effect = lambda *args: pod.PodClient.submit_verified(client, *args)
         partner.matching.return_value = []
         client.reserve_id, client.enc, client.fid = "15133", "enc", "fid"
         client.session.cookies = {"oa_uid": "11"}

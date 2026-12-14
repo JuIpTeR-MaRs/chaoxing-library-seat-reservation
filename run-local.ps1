@@ -188,12 +188,31 @@ function Save-PreviousRunLog([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $archive = Join-Path $project 'logs'
     New-Item -ItemType Directory -Force -Path $archive | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # The copy holds the PREVIOUS run, so name it after that run's own first
+    # line.  Stamping the archiving moment made every file look one day newer
+    # than its content (last-run-20261201-215902.log holds the 11-30 run).
+    $stamp = $null
+    try {
+        $first = Get-Content -LiteralPath $Path -TotalCount 1 -Encoding UTF8 | ForEach-Object {
+            $_ | ConvertFrom-Json -ErrorAction Stop
+        }
+        if ($first.ts) {
+            $stamp = ([datetimeoffset]::Parse([string]$first.ts)).ToString('yyyyMMdd-HHmmss')
+        }
+    } catch {
+        $stamp = $null
+    }
+    if (-not $stamp) {
+        $stamp = (Get-Item -LiteralPath $Path).LastWriteTime.ToString('yyyyMMdd-HHmmss')
+    }
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Path)
-    Copy-Item -LiteralPath $Path -Destination (Join-Path $archive ("$name-$stamp.log"))
+    $target = Join-Path $archive ("$name-$stamp.log")
+    if ($target -eq $Path) { return }
+    Copy-Item -LiteralPath $Path -Destination $target
+    # Auto-delete archived logs older than one week.
+    $cutoff = (Get-Date).AddDays(-7)
     Get-ChildItem -LiteralPath $archive -Filter '*.log' |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip 60 |
+        Where-Object { $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 if (-not $CheckOnly) { Save-PreviousRunLog $log }

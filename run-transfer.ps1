@@ -19,12 +19,30 @@ function Save-PreviousRunLog([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $archive = Join-Path $project 'logs'
     New-Item -ItemType Directory -Force -Path $archive | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # Name the copy after the archived run's own first line, not after this
+    # archiving moment: the old naming made every file look a day newer.
+    $stamp = $null
+    try {
+        $first = Get-Content -LiteralPath $Path -TotalCount 1 -Encoding UTF8 | ForEach-Object {
+            $_ | ConvertFrom-Json -ErrorAction Stop
+        }
+        if ($first.ts) {
+            $stamp = ([datetimeoffset]::Parse([string]$first.ts)).ToString('yyyyMMdd-HHmmss')
+        }
+    } catch {
+        $stamp = $null
+    }
+    if (-not $stamp) {
+        $stamp = (Get-Item -LiteralPath $Path).LastWriteTime.ToString('yyyyMMdd-HHmmss')
+    }
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Path)
-    Copy-Item -LiteralPath $Path -Destination (Join-Path $archive ("$name-$stamp.log"))
+    $target = Join-Path $archive ("$name-$stamp.log")
+    if ($target -eq $Path) { return }
+    Copy-Item -LiteralPath $Path -Destination $target
+    # Auto-delete archived logs older than one week.
+    $cutoff = (Get-Date).AddDays(-7)
     Get-ChildItem -LiteralPath $archive -Filter '*.log' |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip 60 |
+        Where-Object { $_.LastWriteTime -lt $cutoff } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -34,9 +52,12 @@ function Show-TransferResult([int]$Code) {
             try { $_ | ConvertFrom-Json -ErrorAction Stop } catch { }
         })
         $outcome = @($events | Where-Object { $_.transfer -eq 'result' }) | Select-Object -Last 1
+        $fromLabel = if ($outcome.from) { '账号' + $outcome.from } else { '转出账号' }
+        $toLabel = if ($outcome.to) { '账号' + $outcome.to } else { '转入账号' }
         $modeNames = @{
-            cancel_source = '取消账号2的预约'
-            transfer = '账号2转给账号1'
+            cancel_source = '取消' + $fromLabel + '的预约'
+            transfer = $fromLabel + '转给' + $toLabel
+            fill_gaps = $fromLabel + '补' + $toLabel + '空缺'
             none = '无操作'
         }
         $resultNames = @{
@@ -112,6 +133,16 @@ function Show-TransferResult([int]$Code) {
             if ($records.Count -eq 0 -and $verified -eq 'none') {
                 $details += $label + '预约信息：没有查到预约记录'
             }
+        }
+        if ($outcome -and $outcome.PSObject.Properties['combined_missing']) {
+            $combined = if ($null -eq $outcome.combined_missing) { '待核对' }
+                        elseif ($outcome.combined_missing.Count -eq 0) { '无' }
+                        else { ($outcome.combined_missing | ForEach-Object { $_ -join '–' }) -join '、' }
+            $details += '两账号合计仍缺：' + $combined
+        }
+        $pendingLabels = @{ cancel = '取消'; book = '接收'; restore = '约回' }
+        foreach ($item in $outcome.pending_verification) {
+            $details += '待核对：账号' + $item.account + ' · ' + ($item.time -join '–') + ' · ' + $pendingLabels[$item.operation]
         }
         if ($null -eq $outcome) {
             $details += '日志不完整，是否转预约成功无法判断。'

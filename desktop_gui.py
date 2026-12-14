@@ -121,6 +121,14 @@ def parse_room(value):
     raise ValueError("请选择阅览区，或输入数字 roomid。")
 
 
+def parse_account_choice(value, label="账号"):
+    """Read the 1-based account number from a "账号 N" combobox value."""
+    match = re.search(r"(\d+)\s*$", str(value or "").strip())
+    if not match:
+        raise ValueError(f"请选择{label}。")
+    return int(match.group(1))
+
+
 def parse_dept_id(value):
     value = value.strip()
     if "?" in value:
@@ -282,6 +290,7 @@ class SeatApp(tk.Tk):
         self.busy = False
         self.last_query = None
         self.room_names = dict(ROOMS)
+        self.room_meta = {}
         self.loaded_dept = None
         self.saved_username = ""
         self.account_index = 0
@@ -349,6 +358,7 @@ class SeatApp(tk.Tk):
         self.username = tk.StringVar()
         self.password = tk.StringVar()
         self.show_password = tk.BooleanVar(value=False)
+        self.dept_id = tk.StringVar()
         self.account_choice = tk.StringVar(value="账号 1")
         shell = ttk.Frame(self, style="Surface.TFrame")
         shell.pack(fill="both", expand=True)
@@ -412,8 +422,14 @@ class SeatApp(tk.Tk):
         ttk.Button(account, text="保存账号", command=self._save_account).grid(row=3, column=3, padx=(12, 0))
         account.columnconfigure(0, weight=1)
         account.columnconfigure(1, weight=1)
-        ttk.Label(account, text="账号信息保存在本机 config.local.json，定时任务使用同一份配置。",
-                  style="SurfaceHint.TLabel").grid(row=4, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        ttk.Label(account, text="学校选座链接或 deptIdEnc", style="Field.TLabel").grid(
+            row=4, column=0, columnspan=4, sticky="w", pady=(14, 0))
+        self.account_dept_entry = ttk.Entry(account, textvariable=self.dept_id)
+        self.account_dept_entry.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(5, 0))
+        ttk.Label(account, text="新账号默认沿用当前账号的学校；粘贴学习通“座位预约”链接可自动识别 deptIdEnc。"
+                              "账号信息保存在本机 config.local.json，定时任务使用同一份配置。",
+                  style="SurfaceHint.TLabel", wraplength=560).grid(
+                      row=6, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
         manual_page = ttk.Frame(outer, style="Surface.TFrame")
         schedule_page = ttk.Frame(outer, style="Surface.TFrame")
@@ -445,7 +461,6 @@ class SeatApp(tk.Tk):
         search.pack(fill="x", pady=(0, 15))
         ttk.Label(search, text="手动预约", style="PageTitle.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Label(search, text="学校选座链接或 deptIdEnc", style="Field.TLabel").grid(row=1, column=0, columnspan=4, sticky="w", pady=(13, 0))
-        self.dept_id = tk.StringVar()
         self.room = tk.StringVar(value=list(ROOMS)[1])
         default_day, default_start = manual_default_datetime()
         self.day = tk.StringVar(value=default_day)
@@ -644,14 +659,26 @@ class SeatApp(tk.Tk):
         transfer_row = ttk.Frame(rules_form, style="Surface.TFrame")
         transfer_row.grid(row=11, column=0, columnspan=3, sticky="w", pady=(10, 0))
         self.transfer_enabled = tk.BooleanVar(value=False)
-        ttk.Checkbutton(transfer_row, text="仅将账号2定时预约成功且全部约满的座位转给账号1",
-                        variable=self.transfer_enabled).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Label(transfer_row, text="转预约时间", style="Field.TLabel").grid(
+        ttk.Checkbutton(transfer_row, text="启用转预约（把转出账号的座位转给转入账号）",
+                        variable=self.transfer_enabled).grid(row=0, column=0, columnspan=6, sticky="w")
+        ttk.Label(transfer_row, text="转出账号", style="Field.TLabel").grid(
             row=1, column=0, sticky="w", pady=(8, 0))
+        self.transfer_from = tk.StringVar(value="账号 2")
+        self.transfer_from_combo = ttk.Combobox(transfer_row, textvariable=self.transfer_from,
+                                                state="readonly", width=12, values=["账号 1", "账号 2"])
+        self.transfer_from_combo.grid(row=1, column=1, sticky="w", padx=(6, 16), pady=(8, 0))
+        ttk.Label(transfer_row, text="转入账号", style="Field.TLabel").grid(
+            row=1, column=2, sticky="w", pady=(8, 0))
+        self.transfer_to = tk.StringVar(value="账号 1")
+        self.transfer_to_combo = ttk.Combobox(transfer_row, textvariable=self.transfer_to,
+                                              state="readonly", width=12, values=["账号 1", "账号 2"])
+        self.transfer_to_combo.grid(row=1, column=3, sticky="w", padx=(6, 16), pady=(8, 0))
+        ttk.Label(transfer_row, text="转预约时间", style="Field.TLabel").grid(
+            row=1, column=4, sticky="w", pady=(8, 0))
         self.transfer_at = tk.StringVar(value="22:30")
-        self._time_picker(transfer_row, self.transfer_at).grid(row=1, column=1, sticky="w", padx=(6, 0), pady=(8, 0))
-        ttk.Label(rules_form, text="两个账号共用。账号1已全部约到则只取消账号2；账号1只约到部分而"
-                             "账号2全部约到，则先取消账号1再转。需两个账号都已保存定时预约。",
+        self._time_picker(transfer_row, self.transfer_at).grid(row=1, column=5, sticky="w", padx=(6, 0), pady=(8, 0))
+        ttk.Label(rules_form, text="两个账号共用。转入账号已全部约到则只取消转出账号；转入账号有空缺而"
+                             "转出账号约到该时段，则取消转出账号对应记录、把空缺时段补给转入账号。需两个账号都已保存定时预约。",
                   style="SurfaceHint.TLabel", justify="left", wraplength=640).grid(
             row=12, column=0, columnspan=3, sticky="w")
         form.columnconfigure(0, weight=1)
@@ -856,7 +883,8 @@ class SeatApp(tk.Tk):
                 self.username.set(account.get("username", ""))
                 self.password.set(account.get("password", ""))
                 self.saved_username = self.username.get().strip()
-                self.dept_id.set(account.get("deptIdEnc") or data.get("deptIdEnc", SCHOOL_DEPT_ID_ENC))
+                self.dept_id.set(account.get("deptIdEnc") or data.get("deptIdEnc")
+                                 or SCHOOL_DEPT_ID_ENC)
             finally:
                 self._loading_account = False
             manual = account.get("manual") or {}
@@ -874,13 +902,21 @@ class SeatApp(tk.Tk):
                 self.end.set("23:59")
             self.schedule_at.set(account.get("scheduleAt", data.get("scheduleAt", "22:00")))
             self.auto_cancel_other.set(data.get("autoCancelOtherOnSuccess") is True)
+            account_choices = [f"账号 {number}" for number in range(1, len(accounts) + 1)]
+            self.transfer_from_combo.configure(values=account_choices)
+            self.transfer_to_combo.configure(values=account_choices)
             try:
                 transfer = transfer_settings(data)
                 self.transfer_enabled.set(transfer["enabled"])
                 self.transfer_at.set(transfer["at"])
+                transfer_from, transfer_to = transfer["from"], transfer["to"]
             except ValueError:
                 self.transfer_enabled.set(False)
                 self.transfer_at.set("22:30")
+                transfer_from, transfer_to = 2, 1
+            last = len(accounts)
+            self.transfer_from.set(f"账号 {min(max(transfer_from, 1), last)}")
+            self.transfer_to.set(f"账号 {min(max(transfer_to, 1), last)}")
             self.schedule_room.set(str(account.get("roomid", "")))
             seats = account.get("seatid") or []
             self.schedule_seat.set(str(seats[0]) if seats else "")
@@ -1021,14 +1057,22 @@ class SeatApp(tk.Tk):
             self.records_attention_label.configure(fg=COLORS["ink"])
             self.records_summary.set("账号已更改，请刷新预约记录。")
             self._update_cancel_button()
-            self.dept_id.set("")
+            if self.saved_username:
+                # An existing account's identity changed: the school may differ,
+                # so the link has to be confirmed again.
+                self.dept_id.set("")
+                self.status.set("账号已更换；请确认该学校的选座链接后加载区域。")
+            else:
+                # Filling a brand-new account: it inherits the current school,
+                # so typing the username must not wipe the link.
+                self.status.set("填写新账号的账号和密码后保存；学校沿用当前账号的选座链接。")
             self.room_combo.configure(values=[])
             self.schedule_room_combo.configure(values=[])
             self.room_names = {}
+            self.room_meta = {}
             self.loaded_dept = None
             self.room.set("")
             self.schedule_room.set("")
-            self.status.set("账号已更换；请填写该学校的选座链接以加载区域。")
 
     def _toggle_password(self):
         self.password_entry.configure(show="" if self.show_password.get() else "●")
@@ -1046,7 +1090,8 @@ class SeatApp(tk.Tk):
                 "backups": [dict(plan) for plan in self.backup_plans],
                 "weekday": {name: list(value) for name, value in self.weekday_times.items()},
                 "skipHolidays": bool(self.skip_holidays.get()),
-                "transfer": [bool(self.transfer_enabled.get()), self.transfer_at.get().strip()],
+                "transfer": [bool(self.transfer_enabled.get()), self.transfer_at.get().strip(),
+                             self.transfer_from.get().strip(), self.transfer_to.get().strip()],
             }
         except (ValueError, KeyError):
             return None
@@ -1061,6 +1106,10 @@ class SeatApp(tk.Tk):
         """
         loaded = getattr(self, "_loaded_schedule", None)
         current = self._schedule_state()
+        if loaded is None and current is None:
+            # A blank account loads nothing and can save nothing: that is not an
+            # unsaved edit, so adding an account must not ask to discard it.
+            return False
         return current is None or current != loaded
 
     def _select_account(self, _event=None):
@@ -1089,6 +1138,7 @@ class SeatApp(tk.Tk):
             self._pod_tab_changed(mode)
         self.loaded_dept = None
         self.room_names = {}
+        self.room_meta = {}
         self.room_combo.configure(values=[])
         self.schedule_room_combo.configure(values=[])
         self._load_fields()
@@ -1153,17 +1203,24 @@ class SeatApp(tk.Tk):
                 return
             data = load_config()
             first = data["reserve"][0]
+            current = data["reserve"][self.account_index]
+            # A new account usually belongs to the same school; inheriting the
+            # link keeps "添加账号 -> 填账号密码 -> 保存" working without a detour
+            # through the manual page.
+            dept = (current.get("deptIdEnc") or data.get("deptIdEnc")
+                    or first.get("deptIdEnc") or "")
             data["reserve"].append({"username": "", "password": "", "roomid": "",
                                     "seatid": [], "time": list(first.get("time") or ["11:00", "15:00"]),
                                     "backups": [], "daysofweek": [], "scheduleAt": "22:00",
-                                    "skipHolidays": True, "adjustments": {}, "deptIdEnc": "",
+                                    "skipHolidays": True, "adjustments": {}, "deptIdEnc": dept,
                                     "scheduleEnabled": False})
             with CONFIG_PATH.open("w", encoding="utf-8") as file:
                 json.dump(data, file, ensure_ascii=False, indent=2)
                 file.write("\n")
             self.account_index = len(data["reserve"]) - 1
             self._load_fields()
-            self.status.set(f"账号 {self.account_index + 1} 已添加；保存定时预约后才会创建该账号的任务。")
+            self.status.set(f"账号 {self.account_index + 1} 已添加；填写账号和密码后点“保存账号”，"
+                            "保存定时预约后才会创建该账号的任务。")
         except (OSError, ValueError, KeyError, IndexError) as error:
             messagebox.showerror("添加失败", str(error), parent=self)
 
@@ -1184,6 +1241,7 @@ class SeatApp(tk.Tk):
             self.pod_panels.clear()
             self.loaded_dept = None
             self.room_names = {}
+            self.room_meta = {}
             self.room_combo.configure(values=[])
             self.schedule_room_combo.configure(values=[])
             self.record_rows = {}
@@ -1398,7 +1456,7 @@ class SeatApp(tk.Tk):
         self.records_attention.set(f"{pending_count} 条待履约" if pending_count else "暂无待履约预约")
         self.records_attention_label.configure(fg=COLORS["forest"] if pending_count else COLORS["ink"])
         self.records_summary.set(f"当前预约 {len(visible)} 条 · 选中可取消的预约后点击“取消选中预约”"
-                                 + (" · " + "；".join(errors) if errors else ""))
+                                 + (" · " + "、".join(errors) if errors else ""))
         self.status.set("预约记录已更新。")
 
     def _update_cancel_button(self):
@@ -1539,13 +1597,16 @@ class SeatApp(tk.Tk):
         except ValueError:
             current_id = None
         names = {}
+        meta = {}
         for room in rooms:
             parts = [str(room.get(key) or "").strip() for key in
                      ("firstLevelName", "secondLevelName", "thirdLevelName")]
             label = " / ".join(part for part in parts if part)
             room_id = str(room["id"])
             names[f"{label or '未命名区域'}（{room_id}）"] = room_id
+            meta[room_id] = room
         self.room_names = names
+        self.room_meta = meta
         self.loaded_dept = dept_id_enc
         self.room_combo.configure(values=list(names))
         self.schedule_room_combo.configure(values=list(names))
@@ -1989,22 +2050,25 @@ class SeatApp(tk.Tk):
             try:
                 current_transfer = transfer_settings(original)
             except ValueError:
-                current_transfer = {"from": 2, "to": 1}
-            transfer_from, transfer_to = current_transfer["from"], current_transfer["to"]
+                current_transfer = {}
+            transfer_from = parse_account_choice(self.transfer_from.get(), "转出账号")
+            transfer_to = parse_account_choice(self.transfer_to.get(), "转入账号")
+            account_count = len(updated["reserve"])
             if transfer_enabled:
-                if len(updated["reserve"]) < 2:
+                if account_count < 2:
                     raise ValueError("转预约需要至少两个账号。")
-                if not (1 <= transfer_from <= len(updated["reserve"])
-                        and 1 <= transfer_to <= len(updated["reserve"])
-                        and transfer_from != transfer_to):
-                    raise ValueError("转预约的 from/to 账号序号无效。")
+                if not (1 <= transfer_from <= account_count
+                        and 1 <= transfer_to <= account_count):
+                    raise ValueError("转预约的账号序号超出范围。")
+                if transfer_from == transfer_to:
+                    raise ValueError("转出账号和转入账号不能是同一个。")
                 source_at = str(updated["reserve"][transfer_from - 1]
                                 .get("scheduleAt") or "22:00")
                 if transfer_at <= source_at:
                     raise ValueError(
                         f"转预约时间要晚于账号 {transfer_from} 的执行时间（{source_at}）。")
-            updated[TRANSFER_KEY] = {"enabled": transfer_enabled, "from": transfer_from,
-                                     "to": transfer_to, "at": transfer_at}
+            updated[TRANSFER_KEY] = {**current_transfer, "enabled": transfer_enabled,
+                                     "from": transfer_from, "to": transfer_to, "at": transfer_at}
             task_days = days
         except (ValueError, KeyError, IndexError, OSError) as error:
             messagebox.showerror("定时设置有误", str(error), parent=self)
@@ -2025,7 +2089,7 @@ class SeatApp(tk.Tk):
             source_days = [name for name, _ in WEEKDAYS
                            if name in (source.get("daysofweek") or [])]
             if not source_days:
-                raise ValueError("账号2没有设置执行星期，无法创建转预约任务。")
+                raise ValueError(f"账号{settings['from']}没有设置执行星期，无法创建转预约任务。")
             task_status("Set", settings["at"], source_days,
                         account=settings["from"], kind="transfer")
 
@@ -2091,12 +2155,13 @@ class SeatApp(tk.Tk):
             messagebox.showerror("查询条件有误", str(error), parent=self)
             return
         username, password, day, roomid, start, end = form
+        room = self.room_meta.get(roomid)
         self.last_query = None
         self.tree.delete(*self.tree.get_children())
 
         def task():
             client = self._client(username, password)
-            free, room_name = available_seats(client, day, roomid, start, end)
+            free, room_name = available_seats(client, day, roomid, start, end, room=room)
             return form, free, room_name, dt.datetime.now(LOCAL_TZ)
 
         self._work(task, self._show_query)
@@ -2131,10 +2196,11 @@ class SeatApp(tk.Tk):
             return
 
         username, password, day, roomid, start, end = form
+        room = self.room_meta.get(roomid)
 
         def task():
             client = self._client(username, password, reserve_next_day=(target_day != today))
-            free, _ = available_seats(client, day, roomid, start, end)
+            free, _ = available_seats(client, day, roomid, start, end, room=room)
             if seat_num not in free:
                 return seat_num, [], "该座位已不再全时段可预约，请重新查询。"
 

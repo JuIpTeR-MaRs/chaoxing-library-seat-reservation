@@ -1,0 +1,51 @@
+name: SeatDesk CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seatdesk-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pylint:
+    name: Pylint
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Pylint
+        run: python -m pip install pylint==3.3.9
+      - name: Lint tracked Python files
+        run: git ls-files -z -- '*.py' | xargs -0 -r python -m pylint
+
+  concurrency:
+    name: Windows concurrency regression
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install requests cryptography
+      - name: Check shared state, Windows file locks and request budgets
+        run: python -m tests.run_ci

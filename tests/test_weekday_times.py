@@ -179,6 +179,7 @@ class RetryCapOrderTests(unittest.TestCase):
                 mock.patch.object(runner, "trace_http_timings",
                                   side_effect=lambda session: seen.update(
                                       cap=getattr(session, "temporary_retry_attempts", None))), \
+                mock.patch.object(runner, "clock_offset", return_value=0.0), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             runner.run_account(self._args(), {"scheduleAt": "00:00", "skipHolidays": False},
                                account())
@@ -191,6 +192,7 @@ class RetryCapOrderTests(unittest.TestCase):
                 mock.patch.object(runner, "trace_http_timings",
                                   side_effect=lambda session: seen.update(
                                       cap=getattr(session, "temporary_retry_attempts", None))), \
+                mock.patch.object(runner, "clock_offset", return_value=0.0), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             runner.run_account(self._args(), {"scheduleAt": "00:00", "skipHolidays": False},
                                account(fastSprint=False))

@@ -11,12 +11,14 @@ from unittest import mock
 import requests
 
 import reserve_segments as runner
+import scheduled_provenance
 
 
 class FakeResponse:
     def __init__(self, payload):
         self._payload = payload
         self.text = ""
+        self.content = json.dumps(payload).encode("utf-8")
 
     def json(self):
         return self._payload
@@ -129,7 +131,8 @@ class PatientSubmitTests(unittest.TestCase):
         covered, events = run(client, submit_timeout=runner.PATIENT_SUBMIT_TIMEOUT,
                               verify_timeout=runner.VERIFY_TIMEOUT)
         self.assertEqual([submit["timeout"] for submit in client.submits],
-                         [runner.PATIENT_SUBMIT_TIMEOUT] * 3 + [20.0])
+                         [runner.PATIENT_SUBMIT_TIMEOUT] * 3
+                         + [runner.RETRY_SUBMIT_TIMEOUT_PATIENT])
         index_calls = [call for call in client.requests.calls
                        if "/data/apps/seat/index" in call["url"]]
         self.assertEqual(index_calls[0]["timeout"], runner.VERIFY_TIMEOUT)
@@ -170,14 +173,20 @@ class FastRaceTests(unittest.TestCase):
         self.assertEqual(len(client.submits), 3)
 
     def test_submit_budgets_allow_observed_slow_responses(self):
-        self.assertEqual(runner.submit_timeouts({})[0], 8)
+        # 2026-12-02: answers landed at 13-18.7s, so a 12s cut-off only made
+        # "unknown" outcomes; both budgets must stay above the observed tail.
+        self.assertEqual(runner.submit_timeouts({})[0], 18)
         self.assertGreater(runner.submit_timeouts({"patientSubmit": True})[0],
                            runner.submit_timeouts({})[0])
+        self.assertGreaterEqual(runner.FAST_SUBMIT_TIMEOUT, 18.0)
+        self.assertGreaterEqual(runner.RETRY_SUBMIT_TIMEOUT_PATIENT, 20.0)
 
     def test_congestion_retry_waits_longer_after_all_initial_slots(self):
         client = FakeClient(["timeout", "ok", "ok", "ok"], records=[])
         _, events = run(client)
-        self.assertEqual([s["timeout"] for s in client.submits], [8, 8, 8, 15])
+        self.assertEqual([s["timeout"] for s in client.submits],
+                         [runner.FAST_SUBMIT_TIMEOUT] * 3
+                         + [runner.RETRY_SUBMIT_TIMEOUT])
         self.assertEqual([s["times"] for s in client.submits], [
             ["18:00", "22:00"], ["14:00", "18:00"],
             ["10:00", "14:00"], ["18:00", "22:00"]])
@@ -209,12 +218,12 @@ class FastRaceTests(unittest.TestCase):
         self.assertEqual(confirmed[0]["elapsed_ms"] >= 0, True)
         self.assertEqual([e for e in events if e.get("verify")], [{"verify": "checked", "deferred": 1}])
 
-    def test_unverified_timeout_retries_once(self):
+    def test_unverified_timeout_blocks_retry(self):
         client = FakeClient(["timeout", "ok", "ok", "ok"], verify_fails=True)
         covered, events = run(client)
-        self.assertEqual(client.token_calls, 4)        # 3 chunks + 1 retry
-        self.assertTrue(any(e.get("progress") == "retry_unverified" for e in events))
-        self.assertEqual(len(covered), 3)
+        self.assertEqual(client.token_calls, 3)        # verification failed: no retry
+        self.assertFalse(any(e.get("progress") == "retry_unverified" for e in events))
+        self.assertEqual(len(covered), 2)
         self.assertTrue(any(e.get("verify") == "unavailable" for e in events))
 
     def test_timeout_missing_from_records_is_retried_once(self):
@@ -239,6 +248,51 @@ class FastRaceTests(unittest.TestCase):
         self.assertFalse(final["success"])
         self.assertEqual(final.get("reason"), "seat_taken")
 
+    def test_missing_slot_falls_back_to_backup_seat_on_retry(self):
+        """The primary retry timing out again hands the slot to the backup seat."""
+        two_plans = [
+            {"plan": 1, "roomid": "11031", "seatid": ["144"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+            {"plan": 2, "roomid": "11031", "seatid": ["143"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+        ]
+        client = FakeClient(["timeout", "ok", "ok", "timeout", "ok"], records=[])
+        events = []
+        covered = runner.fast_race(
+            client, {"scheduleAt": "22:00"}, two_plans, "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(21, 59, 58)),
+            sleep_fn=lambda _seconds: None)
+        logged = [json.loads(event) for event in events]
+        self.assertEqual([s["seat"] for s in client.submits],
+                         ["144", "144", "144", "144", "143"])
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080), (1080, 1320)])
+        retried = [e for e in logged if e.get("progress") == "retry_missing"]
+        self.assertEqual([e["plan_number"] for e in retried], [1, 2])
+
+    def test_backup_seat_taken_keeps_slot_missing(self):
+        """A missing slot stays failed when every plan rejects it."""
+        two_plans = [
+            {"plan": 1, "roomid": "11031", "seatid": ["144"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+            {"plan": 2, "roomid": "11031", "seatid": ["143"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+        ]
+        client = FakeClient(["timeout", "ok", "ok",
+                             "msg:该时间段已被占用！", "msg:该时间段已被占用！"], records=[])
+        events = []
+        covered = runner.fast_race(
+            client, {"scheduleAt": "22:00"}, two_plans, "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(21, 59, 58)),
+            sleep_fn=lambda _seconds: None)
+        logged = [json.loads(event) for event in events]
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080)])
+        final = [e for e in logged
+                 if e.get("time") == ["18:00", "22:00"] and "success" in e][-1]
+        self.assertFalse(final["success"])
+        self.assertEqual(final.get("reason"), "seat_taken")
+
     def test_unconfirmed_timeout_is_reported_as_unknown(self):
         client = FakeClient(["timeout", "ok", "ok", "ok"], verify_fails=True)
         _, events = run(client)
@@ -259,6 +313,9 @@ class FastRaceTests(unittest.TestCase):
         sleeps = []
 
         def sleep(seconds):
+            if not sleeps:
+                self.assertEqual(client.token_calls, 1)
+            self.assertFalse(client.submits)
             sleeps.append(round(seconds, 2))
             clock["now"] += dt.timedelta(seconds=seconds)
 
@@ -266,7 +323,8 @@ class FastRaceTests(unittest.TestCase):
         runner.fast_race(client, {"scheduleAt": "22:00"}, plans(), "10:00", "22:00",
                          "2026-11-05", emit=lambda _: None, now_fn=lambda: clock["now"],
                          sleep_fn=sleep)
-        self.assertEqual(sleeps, [7.5, 2.8])           # solve captcha 2.5s early, then fire
+        self.assertEqual(sleeps, [7.5, 2.8])
+        self.assertEqual([s["token"] for s in client.submits], ["token1", "token2", "token3"])
         self.assertGreaterEqual(clock["now"], opening + dt.timedelta(seconds=0.3))
 
     def test_partial_held_does_not_hide_the_morning_gap_and_302_is_retried(self):
@@ -293,30 +351,29 @@ class FastRaceTests(unittest.TestCase):
         self.assertEqual([submit["times"] for submit in client.submits],
                          [["18:00", "22:00"], ["14:00", "18:00"], ["10:00", "14:00"],
                           ["15:00", "18:00"], ["11:00", "15:00"],
-                          ["14:00", "18:00"], ["15:00", "18:00"],
                           ["10:00", "14:00"]])
         self.assertTrue(any(event.get("progress") == "retry_rejected" for event in logged))
-        self.assertTrue(any(event.get("success") is True and
+        self.assertTrue(any(event.get("outcome") == "unknown" and
                             event.get("time") == ["10:00", "14:00"] for event in logged))
-        self.assertEqual(sorted(covered), [(600, 840), (1080, 1320)])
+        self.assertEqual(sorted(covered), [(1080, 1320)])
         self.assertNotIn((660, 900), covered)     # 11:00-15:00 is not fully held
         self.assertEqual(runner.uncovered_segments("10:00", "22:00", covered),
-                         [["14:00", "18:00"]])
+                         [["10:00", "14:00"], ["14:00", "18:00"]])
         self.assertEqual(client.captcha_calls, 2)  # sprint + post-pass refresh
 
 
 class VerifyRetryTests(unittest.TestCase):
     """The check can prove a timed-out submit landed; already-held must count."""
 
-    def test_already_held_during_retry_counts_as_coverage(self):
+    def test_failed_verification_does_not_assume_already_held(self):
         client = FakeClient(["timeout", "ok", "ok",
                              "msg:当前时间段您已有预约，请选择其他时间段"],
                             verify_fails=True)
         covered, events = run(client)
-        self.assertEqual(client.token_calls, 4)
-        self.assertEqual(sorted(covered), [(600, 840), (840, 1080), (1080, 1320)])
+        self.assertEqual(client.token_calls, 3)
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080)])
         held = [e for e in events if e.get("reason") == "already_held"]
-        self.assertEqual(len(held), 1)
+        self.assertEqual(len(held), 0)
 
     def test_one_retry_per_timeslot_across_backup_plans(self):
         two_plans = [
@@ -335,10 +392,10 @@ class VerifyRetryTests(unittest.TestCase):
             now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(21, 59, 58)),
             sleep_fn=lambda _seconds: None)
         logged = [json.loads(event) for event in events]
-        self.assertEqual(len(client.submits), 6)       # 3 sprint + 3 retries
+        self.assertEqual(len(client.submits), 3)       # no retry without verification
         self.assertEqual(len([e for e in logged
-                              if e.get("progress") == "retry_unverified"]), 3)
-        self.assertEqual(sorted(covered), [(600, 840), (840, 1080), (1080, 1320)])
+                              if e.get("progress") == "retry_unverified"]), 0)
+        self.assertEqual(covered, [])
 
 
 class ResilienceTests(unittest.TestCase):
@@ -359,6 +416,115 @@ class ResilienceTests(unittest.TestCase):
         covered, events = run(client)
         self.assertEqual(len(covered), 2)
         self.assertTrue(any("无法解析" in (e.get("message") or "") for e in events))
+
+
+class RetryPolicyTests(unittest.TestCase):
+    """2026-12-02: 64 of 110 submits timed out; retries hammered one slot."""
+
+    def _plans(self, seats):
+        return [{"plan": index + 1, "roomid": "11031", "seatid": [seat],
+                 "segments": [["10:00", "14:00"], ["14:00", "18:00"],
+                              ["18:00", "22:00"]]}
+                for index, seat in enumerate(seats)]
+
+    def _race(self, client, plans, sleeps=None):
+        events = []
+        covered = runner.fast_race(
+            client, {"scheduleAt": "22:00"}, plans, "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(21, 59, 58)),
+            sleep_fn=(sleeps.append if sleeps is not None else (lambda _s: None)))
+        return covered, [json.loads(event) for event in events]
+
+    def test_backoff_runs_before_resubmitting_a_timed_out_slot(self):
+        sleeps = []
+        client = FakeClient(["timeout", "ok", "ok", "ok"], records=[])
+        _, events = self._race(client, plans(), sleeps)
+        self.assertIn(runner.SUBMIT_RETRY_BACKOFF, sleeps)
+        self.assertEqual([e["seconds"] for e in events
+                          if e.get("progress") == "retry_backoff"],
+                         [runner.SUBMIT_RETRY_BACKOFF])
+
+    def test_a_slot_stops_after_three_submits(self):
+        client = FakeClient(["timeout"] * 9, records=[])
+        _, events = self._race(client, self._plans(["144", "143", "155"]))
+        per_slot = {}
+        for submit in client.submits:
+            per_slot[tuple(submit["times"])] = per_slot.get(tuple(submit["times"]), 0) + 1
+        self.assertTrue(all(count <= runner.MAX_CHUNK_SUBMIT_ATTEMPTS
+                            for count in per_slot.values()), per_slot)
+        self.assertTrue(any(e.get("verify") == "attempt_cap" for e in events))
+
+    def test_two_seat_taken_replies_end_the_slot(self):
+        client = FakeClient(["timeout", "ok", "ok",
+                             "msg:该时间段已被占用！", "msg:该时间段已被占用！",
+                             "msg:该时间段已被占用！"],
+                            records=[])
+        _, events = self._race(client, self._plans(["144", "143", "155"]))
+        evening = [submit["seat"] for submit in client.submits
+                   if submit["times"] == ["18:00", "22:00"]]
+        self.assertEqual(evening, ["144", "144", "143"])
+        self.assertTrue(any(e.get("verify") == "seat_taken_stop" for e in events))
+
+    def test_the_retry_phase_uses_the_longer_budget(self):
+        client = FakeClient(["timeout", "ok", "ok", "ok"], records=[])
+        self._race(client, plans())
+        self.assertEqual(client.submits[-1]["timeout"], runner.RETRY_SUBMIT_TIMEOUT)
+        self.assertGreaterEqual(runner.RETRY_SUBMIT_TIMEOUT,
+                                runner.FAST_SUBMIT_TIMEOUT)
+
+
+class PreparedTokenTests(unittest.TestCase):
+    def test_a_prepared_token_skips_the_page_fetch(self):
+        client = FakeClient(["ok"])
+        result = runner.submit_chunk(client, ["10:00", "14:00"], "11031", "145",
+                                     "", prepared_token=("prepared", "value"))
+        self.assertTrue(result["success"])
+        self.assertEqual(client.token_calls, 0)
+        self.assertEqual(result.get("token_source"), "prepared")
+
+    def test_without_a_prepared_token_the_page_is_fetched(self):
+        client = FakeClient(["ok"])
+        result = runner.submit_chunk(client, ["10:00", "14:00"], "11031", "145", "")
+        self.assertEqual(client.token_calls, 1)
+        self.assertEqual(result.get("token_source"), "fetched")
+
+
+class LogStampTests(unittest.TestCase):
+    """Every log line needs wall-clock time: 2026-12-02 had none at all."""
+
+    def test_json_lines_get_ts_run_id_and_phase(self):
+        output = io.StringIO()
+        runner.set_log_phase("race")
+        stream = runner.install_log_stamps(output)
+        stream.write(json.dumps({"progress": "submitting"}) + "\n")
+
+        line = json.loads(output.getvalue())
+        self.assertIn("ts", line)
+        self.assertIn("T", line["ts"])              # ISO-8601, not HH:MM:SS
+        self.assertEqual(line["run_id"], runner.log_run_id())
+        self.assertEqual(line["phase"], "race")
+
+    def test_a_phase_change_is_visible(self):
+        output = io.StringIO()
+        runner.set_log_phase("retry")
+        stream = runner.install_log_stamps(output)
+        stream.write(json.dumps({"progress": "retry_missing"}) + "\n")
+        stream.flush()
+        self.assertEqual(json.loads(output.getvalue())["phase"], "retry")
+        runner.set_log_phase("run")
+
+    def test_plain_text_lines_pass_through(self):
+        output = io.StringIO()
+        stream = runner.install_log_stamps(output)
+        stream.write("Traceback (most recent call last):\n")
+        self.assertEqual(output.getvalue(), "Traceback (most recent call last):\n")
+
+    def test_the_stream_is_wrapped_only_once(self):
+        output = io.StringIO()
+        first = runner.install_log_stamps(output)
+        second = runner.install_log_stamps(first)
+        self.assertIs(first, second)
 
 
 class ChunkMatchTests(unittest.TestCase):
@@ -412,7 +578,12 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(len([event for event in events if event.get("verify") == "reconciled"][0]["added"]), 1)
 
     def test_held_slot_counts_as_covered_without_retry(self):
-        client = FakeClient(["msg:当前时间段您已有预约，请选择其他时间段", "ok", "ok"])
+        """A genuine already-held reply is confirmed by the record and not retried."""
+        record = {"id": 9, "roomId": "11031", "seatNum": "144",
+                  "startTime": runner.chunk_bounds(["18:00", "22:00"], "2026-11-05")[0],
+                  "endTime": runner.chunk_bounds(["18:00", "22:00"], "2026-11-05")[1]}
+        client = FakeClient(["msg:当前时间段您已有预约，请选择其他时间段", "ok", "ok"],
+                            records=[record])
         covered, events = run(client)
         self.assertEqual(len(covered), 3)
         self.assertEqual(client.token_calls, 3)
@@ -420,8 +591,114 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(len(held), 1)
 
 
+class HeldConfirmationTests(unittest.TestCase):
+    """2026-12-01: two accounts were told "already held" yet held nothing.
+
+    The school's record list is the only proof of a booking, so a held reply has
+    to be checked before it can stand in for coverage.
+    """
+
+    def test_false_held_does_not_trigger_success_callback(self):
+        client = FakeClient(["msg:该时间段您已有预约！"] * 3 + ["taken"] * 3)
+        callback = mock.Mock()
+        covered, events = run(client, on_success=callback)
+        self.assertEqual(covered, [])
+        callback.assert_not_called()
+        self.assertEqual(len(client.submits), 6)
+
+    def test_held_unavailable_is_not_success_and_does_not_resubmit(self):
+        client = FakeClient(["msg:该时间段您已有预约！"] * 3, verify_fails=True)
+        callback = mock.Mock()
+        covered, events = run(client, on_success=callback)
+        self.assertEqual(covered, [])
+        callback.assert_not_called()
+        self.assertEqual(len(client.submits), 3)
+        self.assertEqual(len([e for e in events if e.get("verify") == "held_unavailable"]), 3)
+
+    def test_retry_held_unavailable_stops_without_claiming_coverage(self):
+        client = FakeClient(["timeout", "ok", "ok", "msg:该时间段您已有预约！"])
+        callback = mock.Mock()
+        with mock.patch.object(runner, "current_reservations", side_effect=[[], None]):
+            covered, events = run(client, on_success=callback)
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080)])
+        self.assertEqual(callback.call_count, 2)
+        self.assertEqual(len(client.submits), 4)
+        self.assertTrue(any(e.get("verify") == "held_unavailable" for e in events))
+
+    def test_held_reply_without_a_school_record_is_retried(self):
+        client = FakeClient(["msg:当前时间段您已有预约，请选择其他时间段", "ok", "ok",
+                             "msg:该时间段已被占用！"], records=[])
+        covered, events = run(client)
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080)])
+        self.assertTrue(any(event.get("verify") == "held_unconfirmed" for event in events))
+        self.assertEqual(len(client.submits), 4)      # the unconfirmed slot is retried
+
+    def test_false_held_on_retry_falls_back_to_the_next_seat(self):
+        """The retry must not stop at a held reply the records cannot prove."""
+        two_plans = [
+            {"plan": 1, "roomid": "11031", "seatid": ["144"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+            {"plan": 2, "roomid": "11031", "seatid": ["143"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+        ]
+        records = [{"id": 1, "roomId": "11031", "seatNum": "144",
+                    "startTime": runner.chunk_bounds(["10:00", "14:00"], "2026-11-05")[0],
+                    "endTime": runner.chunk_bounds(["10:00", "14:00"], "2026-11-05")[1]},
+                   {"id": 2, "roomId": "11031", "seatNum": "144",
+                    "startTime": runner.chunk_bounds(["14:00", "18:00"], "2026-11-05")[0],
+                    "endTime": runner.chunk_bounds(["14:00", "18:00"], "2026-11-05")[1]}]
+        client = FakeClient(["timeout", "ok", "ok",
+                             "msg:该时间段您已有预约！", "ok"], records=records)
+        events = []
+        covered = runner.fast_race(
+            client, {"scheduleAt": "22:00"}, two_plans, "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(21, 59, 58)),
+            sleep_fn=lambda _seconds: None)
+        logged = [json.loads(event) for event in events]
+        self.assertEqual([submit["seat"] for submit in client.submits],
+                         ["144", "144", "144", "144", "143"])
+        self.assertEqual(sorted(covered), [(600, 840), (840, 1080), (1080, 1320)])
+        self.assertTrue(any(event.get("verify") == "held_unconfirmed" for event in logged))
+        landed = [event for event in logged
+                  if event.get("time") == ["18:00", "22:00"] and event.get("success")]
+        self.assertEqual(len(landed), 1)
+        self.assertEqual(landed[0]["seatid"], ["143"])
+
+
 class RunAccountRoutingTests(unittest.TestCase):
     """Account 1 must use the fast path; other accounts keep the legacy flow."""
+
+    def test_legacy_held_unavailable_blocks_backup_without_success(self):
+        user = {"username": "u", "password": "p", "roomid": "11031",
+                "seatid": ["144"], "time": ["10:00", "14:00"],
+                "daysofweek": [], "backups": [{"roomid": "11031", "seatid": ["143"],
+                                               "time": ["10:00", "14:00"]}]}
+        client = FakeClient([])
+        client.get_login_status = lambda: None
+        client.login = lambda *args: (True, "")
+        client.requests.post = mock.Mock(return_value=FakeResponse(
+            {"success": False, "msg": "该时间段您已有预约！"}))
+        def submit(*args):
+            client.requests.post("https://office.chaoxing.com/data/apps/seat/submit")
+            return False
+        client.submit = mock.Mock(side_effect=submit)
+        callback = mock.Mock()
+        args = argparse.Namespace(user="config.json", check_only=False, account=1,
+                                  roomid=None, seatid=None, start=None, end=None,
+                                  ignore_weekday=True, ignore_holiday=True, today=True)
+        output = io.StringIO()
+        with mock.patch.object(runner, "reserve", return_value=client), \
+                mock.patch.object(runner, "trace_http_timings"), \
+                mock.patch.object(runner, "clock_offset", return_value=0.0), \
+                mock.patch.object(runner, "current_reservations", return_value=None), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            code = runner.run_account(args, {"skipHolidays": False}, user, on_success=callback)
+        self.assertEqual(code, 1)
+        callback.assert_not_called()
+        self.assertEqual(client.submit.call_count, 1)
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(any(e.get("verify") == "held_unavailable" for e in events))
 
     def _run(self, user):
         client = FakeClient(["ok", "ok", "ok", "ok"])
@@ -437,6 +714,7 @@ class RunAccountRoutingTests(unittest.TestCase):
         config = {"reserve": [user], "scheduleAt": "00:00", "skipHolidays": False,
                   "adjustments": {}}
         with mock.patch.object(runner, "reserve", return_value=client), \
+                mock.patch.object(runner, "clock_offset", return_value=0.0), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = runner.run_account(args, config, user)
         return client, code
@@ -476,6 +754,278 @@ class RunAccountRoutingTests(unittest.TestCase):
         self.assertEqual([s.get("legacy") for s in client.submits],
                          [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]])
         self.assertEqual(len(client.outcomes), 4)   # fast-path get_submit never ran
+
+
+class GapFillDeadlineTests(unittest.TestCase):
+    def test_deadline_is_read_per_account_then_from_the_file(self):
+        self.assertEqual(runner.gap_fill_deadline({"gapFillUntil": "22:10"}, {}),
+                         dt.time(22, 10))
+        self.assertEqual(runner.gap_fill_deadline({}, {"gapFillUntil": "22:05"}),
+                         dt.time(22, 5))
+        self.assertEqual(runner.gap_fill_deadline({"gapFillUntil": "22:20"},
+                                                  {"gapFillUntil": "22:05"}),
+                         dt.time(22, 20))
+
+    def test_an_unparsable_or_missing_time_disables_the_fill(self):
+        for user, config in (({}, {}), ({"gapFillUntil": ""}, {}),
+                             ({"gapFillUntil": "22:60"}, {}),
+                             ({"gapFillUntil": "2212"}, {}),
+                             ({"gapFillUntil": 2212}, {})):
+            self.assertIsNone(runner.gap_fill_deadline(user, config))
+
+
+class ComplementarySprintTests(unittest.TestCase):
+    def test_account_orders_override_global_priority_and_late_check_is_read_only(self):
+        day = "2026-11-05"
+        for order, starts in (("latest_first", ["18:00", "14:00", "10:00"]),
+                              ("earliest_first", ["10:00", "14:00", "18:00"])):
+            with self.subTest(order=order):
+                begin, end = runner.chunk_bounds(
+                    [starts[0], "22:00" if starts[0] == "18:00" else "14:00"], day)
+                record = {"startTime": begin, "endTime": end, "roomId": "11031", "seatNum": "144"}
+                client = FakeClient(["timeout", "ok", "ok"], records=[])
+                events = []
+                clock = dt.datetime.combine(dt.date.today(), dt.time(22, 1))
+                with mock.patch.object(runner, "current_reservations",
+                                       side_effect=[[], [record]]) as read:
+                    covered = runner.fast_race(
+                        client, {"scheduleAt": "22:00", "fastPriorityStart": "14:00"},
+                        plans(), "10:00", "22:00", day, emit=events.append,
+                        now_fn=lambda: clock, sleep_fn=lambda _: None, sprint_order=order,
+                        gap_fill_until=dt.time(22, 10))
+                logged = [json.loads(event) for event in events]
+                self.assertEqual([event["time"][0] for event in logged
+                                  if event.get("progress") == "submitting"], starts)
+                self.assertEqual(len(client.submits), 3)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(runner.uncovered_segments("10:00", "22:00", covered), [])
+                self.assertEqual([event["result"] for event in logged
+                                  if event.get("verify") == "late_result"], ["checked"])
+
+    def test_late_check_does_not_start_after_deadline(self):
+        client = FakeClient(["timeout", "ok", "ok"], records=[])
+        clock = dt.datetime.combine(dt.date.today(), dt.time(22, 10))
+        with mock.patch.object(runner, "current_reservations", return_value=[]) as read:
+            runner.fast_race(client, {"scheduleAt": "22:00"}, plans(),
+                             "10:00", "22:00", "2026-11-05",
+                             now_fn=lambda: clock, sleep_fn=lambda _: self.fail("past deadline"),
+                             sprint_order="latest_first", emit=lambda _: None)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(len(client.submits), 3)
+
+
+class GapFillTests(unittest.TestCase):
+    """The gap fill starts as soon as the burst ends and retries until a deadline."""
+
+    def test_no_fill_without_the_setting(self):
+        client = FakeClient(["ok", "ok", "ok"], records=[])
+        _, events = run(client)
+        self.assertEqual(len(client.submits), 3)
+        self.assertFalse(any(str(e.get("progress", "")).startswith("gap_fill")
+                             for e in events))
+
+    def test_a_complete_run_does_not_enter_the_fill(self):
+        client = FakeClient(["ok", "ok", "ok"], records=[])
+        _, events = run(client, gap_fill_until=dt.time(22, 10))
+        self.assertEqual(len(client.submits), 3)
+        self.assertFalse(any(e.get("progress") == "gap_fill_round" for e in events))
+
+    def test_the_gap_is_retried_on_the_seat_already_held(self):
+        """2026-12-03: 18:00-22:00 lost to seat contention while the rest sat on 143.
+
+        The fill must retry 18:00-22:00 on 143 (the seat the account already
+        holds), not start over at the primary 144 and split the day across seats.
+        """
+        two_plans = [
+            {"plan": 1, "roomid": "11031", "seatid": ["144"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+            {"plan": 2, "roomid": "11031", "seatid": ["143"],
+             "segments": [["10:00", "14:00"], ["14:00", "18:00"], ["18:00", "22:00"]]},
+        ]
+        held = [{"id": 1, "roomId": "11031", "seatNum": "143",
+                 "startTime": runner.chunk_bounds(["10:00", "14:00"], "2026-12-03")[0],
+                 "endTime": runner.chunk_bounds(["10:00", "14:00"], "2026-12-03")[1]},
+                {"id": 2, "roomId": "11031", "seatNum": "143",
+                 "startTime": runner.chunk_bounds(["14:00", "18:00"], "2026-12-03")[0],
+                 "endTime": runner.chunk_bounds(["14:00", "18:00"], "2026-12-03")[1]}]
+        client = FakeClient(["msg:该时间段已被占用！", "msg:该时间段已被占用！",
+                             "msg:该时间段已被占用！", "msg:该时间段已被占用！",
+                             "ok", "ok", "ok"],
+                            records=held)
+        events = []
+        covered = runner.fast_race(
+            client, {"scheduleAt": "22:00"}, two_plans, "10:00", "22:00", "2026-12-03",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(22, 0, 30)),
+            sleep_fn=lambda _seconds: None, gap_fill_until=dt.time(22, 10))
+        logged = [json.loads(event) for event in events]
+        self.assertEqual([s["seat"] for s in client.submits],
+                         ["144", "144", "144", "143", "143", "143", "143"])
+        # The fill must not start over at 144: the day stays on 143.
+        late = [e for e in logged if e.get("phase") == "gap_fill" and "success" in e]
+        self.assertEqual([e["seatid"] for e in late], [["143"]])
+        self.assertEqual(client.submits[-1]["timeout"],
+                         runner.GAP_FILL_SUBMIT_TIMEOUT)
+        self.assertIn((1080, 1320), covered)
+        self.assertTrue(any(e.get("progress") == "gap_fill_round" for e in logged))
+        done = [e for e in logged if e.get("progress") == "gap_fill_done"][-1]
+        self.assertEqual(done["missing"], [])
+        self.assertEqual(done["gained"], [["18:00", "22:00"]])
+
+    def test_a_timed_out_fill_waits_for_the_next_round(self):
+        """One seat per round: a cut-off submit may still be queued server-side."""
+        client = FakeClient(["timeout", "ok", "ok", "timeout"]
+                            + ["timeout"] * runner.GAP_FILL_MAX_ATTEMPTS,
+                            records=[])
+        events = []
+        runner.fast_race(
+            client, {"scheduleAt": "22:00"}, plans(), "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(22, 0, 30)),
+            sleep_fn=lambda _seconds: None, gap_fill_until=dt.time(22, 10))
+        logged = [json.loads(event) for event in events]
+        fills = [e for e in logged if e.get("progress") == "gap_fill"]
+        self.assertEqual(len(fills), runner.GAP_FILL_MAX_ATTEMPTS)
+        self.assertEqual([e["round"] for e in fills],
+                         sorted(e["round"] for e in fills))
+
+    def test_the_fill_skips_a_slot_the_school_recorded_late(self):
+        """A burst timeout that did land must never be submitted twice."""
+        record = {"id": 9, "roomId": "11031", "seatNum": "144",
+                  "startTime": runner.chunk_bounds(["18:00", "22:00"], "2026-11-05")[0],
+                  "endTime": runner.chunk_bounds(["18:00", "22:00"], "2026-11-05")[1]}
+        client = FakeClient(["timeout", "ok", "ok"], records=[record])
+        events = []
+        runner.fast_race(
+            client, {"scheduleAt": "22:00"}, plans(), "10:00", "22:00", "2026-11-05",
+            emit=events.append,
+            now_fn=lambda: dt.datetime.combine(dt.date.today(), dt.time(22, 0, 30)),
+            sleep_fn=lambda _seconds: None, gap_fill_until=dt.time(22, 10))
+        self.assertEqual(len(client.submits), 3)
+        logged = [json.loads(event) for event in events]
+        self.assertFalse(any(e.get("progress") == "gap_fill_round" for e in logged))
+
+    def test_the_fill_starts_at_once_and_stops_at_the_deadline(self):
+        clock = {"now": dt.datetime.combine(dt.date.today(), dt.time(22, 0, 30))}
+
+        def sleep(seconds):
+            clock["now"] += dt.timedelta(seconds=seconds)
+
+        submitted_at = []
+        client = FakeClient(["timeout", "ok", "ok", "msg:该时间段已被占用！"]
+                            + ["timeout"] * runner.GAP_FILL_MAX_ATTEMPTS,
+                            records=[])
+        original = client.get_submit
+
+        def timed_submit(*args, **kwargs):
+            submitted_at.append(clock["now"])
+            return original(*args, **kwargs)
+
+        client.get_submit = timed_submit
+        events = []
+        runner.fast_race(
+            client, {"scheduleAt": "22:00"}, plans(), "10:00", "22:00", "2026-11-05",
+            emit=events.append, now_fn=lambda: clock["now"], sleep_fn=sleep,
+            gap_fill_until=dt.time(22, 10))
+        logged = [json.loads(event) for event in events]
+        fill_rounds = [e["round"] for e in logged if e.get("progress") == "gap_fill"]
+        self.assertEqual(len(fill_rounds), runner.GAP_FILL_MAX_ATTEMPTS)
+        # The first round runs right after the burst (no waiting for a clock time).
+        first_round = submitted_at[4]
+        self.assertLess(first_round, dt.datetime.combine(dt.date.today(),
+                                                         dt.time(22, 1)))
+        self.assertTrue(all(moment < dt.datetime.combine(dt.date.today(),
+                                                         dt.time(22, 10))
+                            for moment in submitted_at))
+
+
+class RecordingSubmitClient(FakeClient):
+    """FakeClient whose submit goes through ``requests.post`` (the traced call)."""
+
+    def get_submit(self, url, times, token, roomid, seatid, captcha="", action=False,
+                   value="", timeout=None):
+        self.submits.append({"times": list(times), "seat": seatid, "timeout": timeout})
+        response = self.requests.post(url=url, params={
+            "roomId": roomid, "seatNum": seatid,
+            "day": (dt.date.today() + dt.timedelta(days=1)).isoformat(),
+            "startTime": times[0], "endTime": times[1]})
+        payload = json.loads(response.content.decode("utf-8"))
+        self.last_submit_payload = payload
+        return bool(payload.get("success"))
+
+
+class SprintAccountGapFillTests(unittest.TestCase):
+    """2026-12-07: a sprint account stopped after the late check and kept the gap.
+
+    ``fastSprintOrder`` used to disable the fill, so one timed-out submit cost the
+    whole chunk until the 22:30 transfer.  The fill now runs for these accounts
+    too, and only after the late check (which keeps it from re-sending a submit
+    that already landed).
+    """
+
+    @staticmethod
+    def _clock():
+        return dt.datetime.combine(dt.date.today(), dt.time(22, 0, 30))
+
+    def test_a_sprint_account_fills_the_gap_after_the_late_check(self):
+        client = FakeClient(["ok", "timeout", "ok", "ok"], records=[])
+        covered, events = run(client, sprint_order="latest_first",
+                              gap_fill_until=dt.time(22, 10), now=self._clock)
+        self.assertEqual([s["times"] for s in client.submits],
+                         [["18:00", "22:00"], ["14:00", "18:00"], ["10:00", "14:00"],
+                          ["14:00", "18:00"]])
+        self.assertEqual(client.submits[-1]["timeout"], runner.GAP_FILL_SUBMIT_TIMEOUT)
+        self.assertTrue(any(e.get("verify") == "late_result" for e in events))
+        self.assertTrue(any(e.get("progress") == "gap_fill_round" for e in events))
+        self.assertEqual(runner.uncovered_segments("10:00", "22:00", covered), [])
+
+    def test_without_the_setting_the_sprint_still_stops_after_the_check(self):
+        client = FakeClient(["ok", "timeout", "ok"], records=[])
+        _, events = run(client, sprint_order="latest_first", now=self._clock)
+        self.assertEqual(len(client.submits), 3)
+        self.assertFalse(any(e.get("progress") == "gap_fill_round" for e in events))
+
+
+class ProvenanceCaptureTests(unittest.TestCase):
+    """2026-12-07: the submit answered "already held" created the record."""
+
+    def test_an_already_held_submit_is_recorded_before_the_send(self):
+        user = {"username": "u3", "password": "p", "roomid": "11031",
+                "seatid": ["144"], "time": ["10:00", "14:00"],
+                "daysofweek": ["Monday", "Tuesday", "Wednesday", "Thursday",
+                               "Friday", "Saturday", "Sunday"],
+                "fastSprint": True, "backups": []}
+        client = RecordingSubmitClient([])
+        client.requests.headers = {}
+        client.get_login_status = lambda: None
+        client.login = lambda username, password: (True, "")
+        client.requests.post = mock.Mock(return_value=FakeResponse(
+            {"success": False, "msg": "当前时间段您已有预约，请选择其他时间段"}))
+        args = argparse.Namespace(user="config.json", check_only=False, account=3,
+                                  roomid=None, seatid=None, start=None, end=None,
+                                  ignore_weekday=True, ignore_holiday=True, today=False)
+        config = {"reserve": [user], "scheduleAt": "00:00", "skipHolidays": False,
+                  "adjustments": {}}
+        saved = {}
+
+        def capture_save(path, username, day, before, attempts, after):
+            saved.update(day=str(day), attempts=list(attempts), after=after)
+
+        with mock.patch.object(runner, "reserve", return_value=client), \
+                mock.patch.object(runner, "clock_offset", return_value=0.0), \
+                mock.patch.object(runner, "current_reservations", return_value=[]), \
+                mock.patch.object(runner, "exclusive_file_lock",
+                                  lambda *a, **k: contextlib.nullcontext()), \
+                mock.patch.object(scheduled_provenance, "save", side_effect=capture_save), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            runner.run_account(args, config, user)
+        self.assertTrue(saved["attempts"],
+                        "an already-held reply still proves the submit went out")
+        self.assertEqual(saved["attempts"][0]["seatNum"], "144")
+        self.assertEqual(saved["attempts"][0]["roomId"], "11031")
+        self.assertEqual([saved["attempts"][0]["startTime"],
+                          saved["attempts"][0]["endTime"]], ["10:00", "14:00"])
 
 
 if __name__ == "__main__":

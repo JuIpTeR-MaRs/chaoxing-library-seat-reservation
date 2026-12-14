@@ -15,6 +15,14 @@ from utils import holidays
 
 TOMORROW = dt.date.today() + dt.timedelta(days=1)
 
+# The CLI stamps every log line with ts/run_id/phase; payload assertions here
+# only care about the event itself.
+STAMP_KEYS = ("ts", "run_id", "phase")
+
+
+def without_stamps(line):
+    return {key: value for key, value in line.items() if key not in STAMP_KEYS}
+
 
 class FakeCalendar:
     """Holiday calendar stub whose coverage and errors are fixed by the test."""
@@ -105,6 +113,11 @@ class HolidaySkipTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(sys, "argv", args))
             stack.enter_context(patch.object(reserve_segments, "reserve", FakeReserve))
+            # The CLI measures the school's clock before the sprint.  Keep that
+            # request out of the suite, and keep the cached offset from leaking
+            # into later tests that compute deadlines from it.
+            stack.enter_context(patch.object(reserve_segments, "clock_offset",
+                                             return_value=0.0))
             if calendar is not None:
                 stack.enter_context(patch.object(reserve_segments.holidays, "calendar",
                                                  return_value=calendar))
@@ -117,8 +130,9 @@ class HolidaySkipTests(unittest.TestCase):
         self.write_config()
         code, lines, _ = self.run_cli("--ignore-weekday", calendar=FakeCalendar({TOMORROW: "春节"}))
         self.assertEqual(code, 0)
-        self.assertEqual(lines, [{"date": str(TOMORROW), "skipped": "statutory holiday",
-                                  "holiday": "春节"}])
+        self.assertEqual([without_stamps(line) for line in lines],
+                         [{"date": str(TOMORROW), "skipped": "statutory holiday",
+                           "holiday": "春节"}])
         self.assertEqual(FakeReserve.created, 0)
 
     def test_ignore_holiday_flag_still_reserves(self):
@@ -181,8 +195,9 @@ class HolidaySkipTests(unittest.TestCase):
         calendar = FakeCalendar(adjustments={TOMORROW: {"kind": "restday", "name": "春节调休放假"}})
         code, lines, _ = self.run_cli("--ignore-weekday", calendar=calendar)
         self.assertEqual(code, 0)
-        self.assertEqual(lines, [{"date": str(TOMORROW), "skipped": "user decision",
-                                  "holiday": None, "adjustment": "春节调休放假"}])
+        self.assertEqual([without_stamps(line) for line in lines],
+                         [{"date": str(TOMORROW), "skipped": "user decision",
+                           "holiday": None, "adjustment": "春节调休放假"}])
         self.assertEqual(FakeReserve.created, 0)
 
     def test_saved_reserve_decision_overrides_holiday_skip(self):

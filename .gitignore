@@ -152,3 +152,4 @@ scheduled-provenance.lock
 pod-team.lock
 pod-team-state.json
 pod-team-state.tmp
+.tmp-tests/

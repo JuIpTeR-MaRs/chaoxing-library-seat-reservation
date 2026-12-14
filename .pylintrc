@@ -1,0 +1,23 @@
+[MAIN]
+py-version = 3.10
+
+[MESSAGES CONTROL]
+# Stage these rules on existing code. Inference-heavy and style checks can be
+# introduced after baselining the dynamic Tk mixins and platform-specific code.
+disable = all
+enable =
+    fatal,
+    syntax-error,
+    undefined-variable,
+    used-before-assignment,
+    possibly-used-before-assignment,
+    function-redefined,
+    duplicate-argument-name,
+    duplicate-key,
+    dangerous-default-value,
+    redefined-argument-from-local,
+    lost-exception
+
+[REPORTS]
+reports = no
+score = no

@@ -3,16 +3,19 @@
 import argparse
 from contextlib import contextmanager
 import datetime as dt
+import email.utils
 import json
 import os
 import re
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 import requests
 
-from utils import holidays, holiday_update, reserve
+from utils import holidays, holiday_update, reserve, verify_param
 
 if os.name == "nt":
     import msvcrt
@@ -193,8 +196,15 @@ WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturd
 
 SPRINT_WINDOW_MAX = 300.0
 SPRINT_TOKEN_LEAD = 4.0
+FAST_TOKEN_LEAD = 10.0
 SPRINT_CAPTCHA_LEAD = 2.5
 SPRINT_FIRE_AFTER = 0.3
+
+# Clock-sync reference: the school's own server decides when a room flips to
+# "open", so its HTTP Date header is the exact clock the sprint must align to.
+CLOCK_REF_HOST = "office.chaoxing.com"
+CLOCK_REF_PATH = "/front/apps/seat/select"
+CLOCK_REF_TIMEOUT = 5.0
 
 # A login-page redirect loop is normally a short-lived network/proxy or site
 # hiccup. The nightly task starts a minute before the opening, so retry with a
@@ -241,14 +251,77 @@ def transient_submit_message(message):
     return any(marker in text for marker in TRANSIENT_SUBMIT_MARKERS)
 
 
+def measure_clock_offset(timeout=CLOCK_REF_TIMEOUT):
+    """Seconds the local clock is ahead of the school server's clock, or None.
+
+    The server's HTTP ``Date`` header is its own clock at the moment it answered,
+    so aligning to it also aligns to when the school flips a room to "open".  The
+    one-way latency is estimated as half the round trip; on a stable link that is
+    within ~0.1s, far tighter than the drift it corrects.
+    """
+    started = time.perf_counter()
+    try:
+        response = requests.get(
+            f"https://{CLOCK_REF_HOST}{CLOCK_REF_PATH}", timeout=timeout,
+            stream=True)
+        rtt = time.perf_counter() - started
+        date_text = response.headers.get("Date")
+        response.close()
+    except Exception:
+        return None
+    if not date_text:
+        return None
+    try:
+        server_time = email.utils.parsedate_to_datetime(date_text)
+    except (TypeError, ValueError):
+        return None
+    if server_time is None:
+        return None
+    if server_time.tzinfo is None:
+        # RFC 7231 mandates a GMT Date; treat a naive one as UTC defensively.
+        server_time = server_time.replace(tzinfo=dt.timezone.utc)
+    return time.time() - (server_time.timestamp() + rtt / 2.0)
+
+
+_CLOCK_OFFSET = 0.0
+
+
+def clock_offset():
+    """Measure and cache the local clock's offset from the school server (seconds).
+
+    Called once from the run flow before the sprint; ``sprint_opening`` then reads
+    the cached value.  A failed measurement leaves the offset at 0.0 (uncorrected),
+    which is the pre-sync behaviour, so a network hiccup can never make things worse.
+    """
+    global _CLOCK_OFFSET
+    measured = measure_clock_offset()
+    _CLOCK_OFFSET = float(measured) if measured is not None else 0.0
+    event = {"clock_offset": round(_CLOCK_OFFSET, 3)}
+    if measured is None:
+        event["clock_sync"] = "unavailable"
+    print(json.dumps(event, ensure_ascii=True), flush=True)
+    return _CLOCK_OFFSET
+
+
+def current_clock_offset():
+    """The cached local-vs-school clock offset (0.0 until :func:`clock_offset` runs)."""
+    return _CLOCK_OFFSET
+
+
 def sprint_opening(config):
-    """Local datetime when next-day reservations open, from the saved schedule time."""
+    """Local datetime when next-day reservations open, from the saved schedule time.
+
+    The local clock is free-running (w32time is off) and can drift ahead of the
+    school server, so the opening is shifted by the measured offset to fire at the
+    school's real open moment rather than the local one.
+    """
     text = str(config.get("scheduleAt") or "").strip()
     try:
         parsed = dt.datetime.strptime(text, "%H:%M").time()
     except ValueError:
         return None
-    return dt.datetime.combine(dt.date.today(), parsed)
+    opening = dt.datetime.combine(dt.date.today(), parsed)
+    return opening + dt.timedelta(seconds=current_clock_offset())
 
 
 def sprint_window(opening, now_fn=dt.datetime.now):
@@ -326,14 +399,59 @@ def prepare_sprint(client, plans, evening_first, target_start, target_end, confi
 # reusing a single captcha result for every chunk.
 
 FAST_SPRINT_KEY = "fastSprint"
-FAST_SUBMIT_TIMEOUT = 8.0
+# The 22:00 opening burst answers submit in 13-19s: on 2026-12-02 a 12s cut-off
+# turned 70% of the sprint's submits into "unknown" while the server was still
+# processing them, and retries that did land took up to 18.7s.
+FAST_SUBMIT_TIMEOUT = 18.0
+# The seat page is the second bottleneck of the burst (5-11s in the logs).
+SEAT_PAGE_TIMEOUT = 12.0
+SEAT_PAGE_TIMEOUT_RETRY = 15.0
 
 # Per-account opt-in: wait for the submit answer before fetching the next seat
 # page.  The school voids a page token as soon as the seat page is fetched again,
-# so a 4s cut-off followed by an immediate refetch can kill a submit that is
+# so a short cut-off followed by an immediate refetch can kill a submit that is
 # still queued server-side.  Only accounts with ``patientSubmit: true`` wait.
 PATIENT_SUBMIT_KEY = "patientSubmit"
-PATIENT_SUBMIT_TIMEOUT = 12.0
+PATIENT_SUBMIT_TIMEOUT = 20.0
+
+# Post-race retries: the school's queue may still be draining, so each bounded
+# retry waits longer than the sprint itself (18.7s was still a success).
+RETRY_SUBMIT_TIMEOUT = 20.0
+RETRY_SUBMIT_TIMEOUT_PATIENT = 25.0
+# A timed-out submit can still be queued server-side; re-submitting immediately
+# only queues behind it.  Wait out the first seconds of the burst first.
+SUBMIT_RETRY_BACKOFF = 8.0
+# Per timeslot: at most three submits and two "seat taken" answers.  On
+# 2026-12-02 one slot burned four submits (145, 142, 146, 147) after the seat
+# was already gone, while the other slots never got their retry.
+MAX_CHUNK_SUBMIT_ATTEMPTS = 3
+MAX_CHUNK_SEAT_TAKEN = 2
+
+# Immediate gap fill: the first minutes after the opening are when the morning
+# slots are still free but the school's submit queue is still draining, so the
+# fill starts the moment the burst ends and tries again every
+# ``GAP_FILL_ROUND_BACKOFF`` seconds until ``gapFillUntil`` (default 22:10) or no
+# gap is left.  Waiting for a fixed late time only loses seats: the slots the run
+# misses are the ones other people take next.
+GAP_FILL_KEY = "gapFillUntil"
+FAST_SPRINT_ORDER_KEY = "fastSprintOrder"
+# Opt-in: fire the first round of the sprint concurrently (one thread per
+# uncovered chunk, sharing one token and captcha), so a slow answer for one
+# slot no longer delays the others.  Requires ``fastSprint`` to have any
+# effect; accounts with a single chunk fall back to the serial pass.
+CONCURRENT_SPRINT_KEY = "concurrentSprint"
+LATE_VERIFY_UNTIL = dt.time(22, 10)
+LATE_VERIFY_DELAY = 60.0
+GAP_FILL_SUBMIT_TIMEOUT = 25.0
+GAP_FILL_ROUND_BACKOFF = 60.0
+GAP_FILL_MAX_ROUNDS = 6
+# Per timeslot in this phase (the race and the first retry pass keep their own
+# budgets).  Three tries spread over the draining queue beat one burst: the first
+# submit usually lands while the school is still processing the opening wave.
+GAP_FILL_MAX_ATTEMPTS = 3
+# Hard stop so the run still ends well inside the 30-minute task limit and before
+# the 22:30 transfer, whatever the configured ``gapFillUntil`` says.
+GAP_FILL_MAX_SECONDS = 480.0
 
 # The post-race check is the only trustworthy source, so it must not be cut
 # short per account: on 2026-11-12 a 2s budget lost a query that answered in
@@ -348,11 +466,20 @@ def fast_mode(user):
     return user.get(FAST_SPRINT_KEY) is True
 
 
+def concurrent_sprint(user):
+    """True when the account opted in to the concurrent first round.
+
+    Only the ``fastSprint`` path honours this flag; a non-sprint account keeps
+    the legacy serial flow regardless.
+    """
+    return user.get(CONCURRENT_SPRINT_KEY) is True
+
+
 def submit_timeouts(user):
     """(submit, verify) seconds for one account.
 
-    ``patientSubmit`` only changes how long a submit waits for its answer (12s vs
-    8s), so the two settings can still be compared side by side in the same
+    ``patientSubmit`` only changes how long a submit waits for its answer (20s vs
+    18s), so the two settings can still be compared side by side in the same
     night.  The post-race check always gets ``VERIFY_TIMEOUT``: it runs after the
     race, so waiting longer costs nothing, while a false "check failed" makes the
     run report the opposite of what actually happened.
@@ -360,6 +487,28 @@ def submit_timeouts(user):
     if user.get(PATIENT_SUBMIT_KEY) is True:
         return PATIENT_SUBMIT_TIMEOUT, VERIFY_TIMEOUT
     return FAST_SUBMIT_TIMEOUT, VERIFY_TIMEOUT
+
+
+def gap_fill_deadline(user, config):
+    """Clock time until which the immediate gap fill keeps trying, or None.
+
+    ``gapFillUntil`` is read per account first (so one account can A/B it) and from
+    the file-wide config second.  An unparsable value disables the fill instead of
+    guessing a time.
+    """
+    text = str((user or {}).get(GAP_FILL_KEY)
+               or (config or {}).get(GAP_FILL_KEY) or "").strip()
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", text):
+        return None
+    hour, minute = (int(part) for part in text.split(":"))
+    return dt.time(hour, minute)
+
+
+def fast_sprint_order(user):
+    order = user.get(FAST_SPRINT_ORDER_KEY)
+    if order is not None and order not in ("earliest_first", "latest_first", "afternoon_first"):
+        raise ValueError("fastSprintOrder must be earliest_first, latest_first or afternoon_first")
+    return order
 
 
 def _solve_captcha(client):
@@ -383,18 +532,27 @@ def seat_page_token(client, roomid, seat):
     return token, value
 
 
-def submit_chunk(client, chunk, roomid, seat, captcha, timeout=FAST_SUBMIT_TIMEOUT):
+def submit_chunk(client, chunk, roomid, seat, captcha, timeout=FAST_SUBMIT_TIMEOUT,
+                 prepared_token=None):
     """One token fetch plus exactly one submit.
 
-    A timeout is *not* a failure: the request may still be processed server-side,
-    so it is returned as ``outcome: unknown`` and resolved by verification later.
+    ``prepared_token`` is a ``(token, value)`` pair fetched before a cancel, so
+    the seat is re-held the moment it becomes free instead of after another
+    5-10s page fetch (2026-12-02 left seat 145 unheld for 17.6s).  A timeout is
+    *not* a failure: the request may still be processed server-side, so it is
+    returned as ``outcome: unknown`` and resolved by verification later.
     """
     started = time.perf_counter()
     result = {"time": [str(chunk[0]), str(chunk[1])], "roomid": str(roomid),
               "seatid": [str(seat)], "success": False, "message": "",
               "reason": None, "reservation_id": None, "outcome": "rejected"}
     try:
-        token, value = seat_page_token(client, roomid, seat)
+        if prepared_token:
+            token, value = prepared_token
+            result["token_source"] = "prepared"
+        else:
+            token, value = seat_page_token(client, roomid, seat)
+            result["token_source"] = "fetched"
     except Exception as error:
         # A single broken page must not abort the whole sprint.
         result.update(error=type(error).__name__, message="座位页面加载失败，未提交",
@@ -433,6 +591,88 @@ def submit_chunk(client, chunk, roomid, seat, captcha, timeout=FAST_SUBMIT_TIMEO
             # "当前时间段您已有预约" means an earlier timed-out submit of ours landed.
             result["reason"] = "already_held"
     return result
+
+
+def _submit_post(client, times, roomid, seatid, token, captcha, value, timeout):
+    """One submit POST returning ``(success, payload)`` without client shared state.
+
+    Mirrors ``reserve.get_submit`` parameter building exactly, but keeps the
+    response local so several submits can run in parallel threads on one
+    session without clobbering ``last_submit_payload``.
+    """
+    day = dt.date.today() + dt.timedelta(days=1 if client.reserve_next_day else 0)
+    parm = {
+        "roomId": roomid,
+        "startTime": times[0],
+        "endTime": times[1],
+        "day": str(day),
+        "seatNum": seatid,
+        "captcha": captcha,
+        "token": token,
+        "type": "1",
+        "verifyData": "1",
+    }
+    parm["enc"] = verify_param(parm, value)
+    response = client.requests.post(
+        client.submit_url, params=parm, verify=True, timeout=timeout)
+    payload = json.loads(response.content.decode("utf-8"))
+    return bool(payload.get("success")), payload
+
+
+def _submit_once(client, chunk, roomid, seat, token, value, captcha, timeout):
+    """Thread-safe one-shot submit with the same result shape as ``submit_chunk``.
+
+    The token is the pre-fetched shared one, so this performs no page fetch and
+    is safe to call from several threads at once.  Timeouts are reported as
+    ``outcome: unknown`` exactly like ``submit_chunk``, so the caller's deferred
+    verification and retry rules apply unchanged.
+    """
+    started = time.perf_counter()
+    result = {"time": [str(chunk[0]), str(chunk[1])], "roomid": str(roomid),
+              "seatid": [str(seat)], "success": False, "message": "",
+              "reason": None, "reservation_id": None, "outcome": "rejected",
+              "token_source": "shared"}
+    try:
+        success, payload = _submit_post(
+            client, [str(chunk[0]), str(chunk[1])], str(roomid), str(seat),
+            token, captcha, value, timeout)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+        result.update(outcome="unknown", error=type(error).__name__,
+                      elapsed_ms=round((time.perf_counter() - started) * 1000))
+        return result
+    except Exception as error:
+        result.update(error=type(error).__name__,
+                      message="提交返回无法解析（可能被重定向），请核对预约记录",
+                      elapsed_ms=round((time.perf_counter() - started) * 1000))
+        return result
+    record = (payload.get("data") or {}).get("seatReserve") or {}
+    message = payload.get("msg", "")
+    result.update(success=bool(success), message=message,
+                  reservation_id=record.get("id"),
+                  outcome="success" if success else "rejected",
+                  elapsed_ms=round((time.perf_counter() - started) * 1000))
+    if not success:
+        if seat_taken_message(message):
+            result["reason"] = "seat_taken"
+        elif seat_held_message(message):
+            result["reason"] = "already_held"
+    return result
+
+
+def _fire_shared_submit(client, chunk, roomid, seat, token, value, captcha, timeout,
+                        barrier, results, index):
+    """Worker for the concurrent first round: one submit, fired at the barrier."""
+    barrier.wait()
+    try:
+        results[index] = _submit_once(client, chunk, roomid, seat, token, value,
+                                      captcha, timeout)
+    except Exception as error:  # _submit_once guards everything; this is a backstop
+        results[index] = {"time": [str(chunk[0]), str(chunk[1])],
+                          "roomid": str(roomid), "seatid": [str(seat)],
+                          "success": False, "message": str(error),
+                          "reason": None, "reservation_id": None,
+                          "outcome": "rejected", "error": type(error).__name__,
+                          "token_source": "shared"}
 
 
 def chunk_bounds(chunk, day):
@@ -516,6 +756,98 @@ def emit_line(line):
     print(line, flush=True)
 
 
+# Serializes log prints that can happen on several threads at once (the HTTP
+# timing entries of the concurrent first round).  ``print`` is two stream
+# writes, so without the lock two threads could merge into one unparsable line.
+_LOG_LOCK = threading.Lock()
+
+
+_LOG_RUN_ID = None
+_LOG_PHASE = "run"
+
+
+def log_run_id():
+    """Stable id shared by every line of this process, to correlate the logs."""
+    global _LOG_RUN_ID
+    if _LOG_RUN_ID is None:
+        _LOG_RUN_ID = (dt.datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M%S-")
+                       + uuid.uuid4().hex[:6])
+    return _LOG_RUN_ID
+
+
+def set_log_phase(name):
+    """Label the current phase (race/retry/verify/transfer) on later lines."""
+    global _LOG_PHASE
+    _LOG_PHASE = str(name or "run")
+
+
+def _now_text():
+    return dt.datetime.now(LOCAL_TZ).isoformat(timespec="milliseconds")
+
+
+class _JsonLogStream:
+    """Stamp every JSON log line with ``ts``, ``run_id`` and ``phase``.
+
+    The nightly logs carried no wall-clock time at all (2026-12-02 had only the
+    ``elapsed_ms`` of finished requests), which made the 22:00 burst impossible to
+    tune from the file.  Stamping at the stream keeps every existing
+    ``print(json.dumps(...))`` call unchanged; non-JSON lines pass through.
+    """
+
+    stamped = True
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._pending = ""
+
+    def write(self, text):
+        self._pending += text
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            self._write_line(line)
+
+    def _write_line(self, line):
+        stripped = line.strip()
+        payload = None
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                payload = json.loads(stripped)
+            except ValueError:
+                payload = None
+        if isinstance(payload, dict):
+            stamped = {"ts": payload.get("ts") or _now_text(),
+                       "run_id": payload.get("run_id") or log_run_id(),
+                       "phase": payload.get("phase") or _LOG_PHASE}
+            stamped.update({key: value for key, value in payload.items()
+                            if key not in stamped})
+            line = json.dumps(stamped, ensure_ascii=True)
+        self._stream.write(line + "\n")
+        # The nightly pipe is read line by line while the run is still going, so
+        # every line must reach it immediately (print(..., flush=True) did this
+        # before the wrapper existed).
+        self._stream.flush()
+
+    def flush(self):
+        if self._pending:
+            self._write_line(self._pending)
+            self._pending = ""
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def install_log_stamps(stream=None):
+    """Wrap stdout once so every log line carries ts/run_id/phase."""
+    target = sys.stdout if stream is None else stream
+    if getattr(target, "stamped", False):
+        return target
+    wrapped = _JsonLogStream(target)
+    if stream is None:
+        sys.stdout = wrapped
+    return wrapped
+
+
 def verify_account_reservations(config, index, user, target_day, emit=emit_line, timeout=10):
     """Log back in and record what the school actually holds for *target_day*.
 
@@ -580,7 +912,8 @@ def verify_account_reservations(config, index, user, target_day, emit=emit_line,
     return event
 
 
-def _chunk_event(target_day, plan, chunk, result):
+def _chunk_event(target_day, plan, chunk, result, phase=None, attempt=None,
+                 timeout=None):
     event = {
         "date": str(target_day),
         "plan": plan["plan"],
@@ -593,6 +926,14 @@ def _chunk_event(target_day, plan, chunk, result):
         "reservation_id": result.get("reservation_id"),
         "elapsed_ms": result.get("elapsed_ms"),
     }
+    if phase is not None:
+        event["phase"] = phase
+    if attempt is not None:
+        event["attempt"] = attempt
+    if timeout is not None:
+        event["timeout"] = timeout
+    if result.get("token_source"):
+        event["token_source"] = result["token_source"]
     if result.get("outcome") == "unknown":
         event["outcome"] = "unknown"
     if result.get("error"):
@@ -604,14 +945,21 @@ def _chunk_event(target_day, plan, chunk, result):
 
 def _race_pass(client, plans, target_start, target_end, covered, captcha,
                target_day, emit, tried, deferred, on_success=None,
-               submit_timeout=FAST_SUBMIT_TIMEOUT, priority_start=None):
+               submit_timeout=FAST_SUBMIT_TIMEOUT, priority_start=None,
+               attempts=None, timed_out=None, taken=None, sprint_order=None, prepared_token=None):
     """Fire every chunk once, in time order, without waiting for retries.
 
     Returns ``covered`` (scheduling coverage), ``deferred`` (timed-out chunks),
     ``confirmed`` (successful submits only), ``held`` (chunks the school
     reported as already held) and ``rejected`` (transient security rejections
-    such as 302).
+    such as 302).  ``attempts`` counts every real submit per timeslot,
+    ``timed_out`` records the slots whose answer was cut off and ``taken`` counts
+    definite "seat taken" rejections, so the retry pass can back off and stop
+    instead of hammering one slot.
     """
+    attempts = {} if attempts is None else attempts
+    timed_out = set() if timed_out is None else timed_out
+    taken = {} if taken is None else taken
     confirmed, held, rejected = [], [], []
     for plan in plans:
         window_start = max(time_minutes(target_start), time_minutes(plan["segments"][0][0]))
@@ -620,29 +968,45 @@ def _race_pass(client, plans, target_start, target_end, covered, captcha,
             continue
         start_text = f"{window_start // 60:02d}:{window_start % 60:02d}"
         end_text = f"{window_end // 60:02d}:{window_end % 60:02d}"
-        for chunk in fast_ordered_segments(start_text, end_text, covered, priority_start):
+        for chunk in fast_ordered_segments(start_text, end_text, covered, priority_start,
+                                           sprint_order):
             key = (chunk[0], chunk[1], str(plan["roomid"]), str(plan["seatid"][0]))
             # Do not resubmit an unresolved slot on every backup seat.
-            if any(chunk == pending for pending, _plan, _result in deferred):
+            if any((spans_overlap(chunk, pending) if sprint_order else chunk == pending)
+                   for pending, _plan, _result in deferred):
                 continue
             if key in tried:
                 continue
             tried.add(key)
+            slot = (chunk[0], chunk[1])
+            next_attempt = attempts.get(slot, 0) + 1
             emit(json.dumps({"progress": "submitting", "plan_number": plan["plan"],
-                             "time": chunk, "roomid": plan["roomid"]},
-                            ensure_ascii=True))
+                             "time": chunk, "roomid": plan["roomid"],
+                             "attempt": next_attempt,
+                             "timeout": submit_timeout}, ensure_ascii=True))
             result = submit_chunk(client, chunk, plan["roomid"], plan["seatid"][0],
-                                  captcha, timeout=submit_timeout)
+                                  captcha, timeout=submit_timeout,
+                                  prepared_token=prepared_token if plan is plans[0] else None)
+            prepared_token = None
+            if result.get("token_source"):
+                # A broken seat page never reached the submit endpoint, so it does
+                # not consume this slot's attempt budget.
+                attempts[slot] = next_attempt
             if result["outcome"] == "unknown":
+                timed_out.add(slot)
                 deferred.append((chunk, plan, result))
                 emit(json.dumps({"progress": "submit_timeout", "plan_number": plan["plan"],
                                  "time": chunk, "error": result.get("error")},
                                 ensure_ascii=True))
                 continue
-            emit(json.dumps(_chunk_event(target_day, plan, chunk, result),
+            if result.get("reason") == "seat_taken":
+                taken[slot] = taken.get(slot, 0) + 1
+            emit(json.dumps(_chunk_event(target_day, plan, chunk, result,
+                                         phase="race", attempt=next_attempt,
+                                         timeout=submit_timeout),
                             ensure_ascii=True))
             if result["success"] or result.get("reason") == "already_held":
-                if on_success is not None:
+                if result["success"] and on_success is not None:
                     on_success()
                 # already_held keeps the sprint from re-submitting the same chunk,
                 # but it is not proof that the whole chunk is booked; the caller
@@ -654,6 +1018,133 @@ def _race_pass(client, plans, target_start, target_end, covered, captcha,
                     held.append((chunk, plan))
             elif transient_submit_message(result.get("message")):
                 rejected.append((chunk, plan))
+    return covered, deferred, confirmed, held, rejected
+
+
+def _concurrent_race_pass(client, plans, target_start, target_end, covered, captcha,
+                          target_day, emit, tried, deferred, on_success=None,
+                          submit_timeout=FAST_SUBMIT_TIMEOUT, priority_start=None,
+                          attempts=None, timed_out=None, taken=None, sprint_order=None, prepared_token=None):
+    """``_race_pass`` with the primary plan's first round fired concurrently.
+
+    The primary plan's uncovered chunks share one seat-page token prepared before
+    opening or fetched on demand (fetching the page again voids the previous token, so a
+    per-chunk fetch would invalidate the sibling chunks) and fire together on
+    one thread each.  Every thread captures its own response, and the main
+    thread merges the results in chunk order afterwards, so every downstream
+    rule (deferred verification, held handling, retry budgets) stays identical
+    to the serial pass.  Backup plans run serially right after the primary,
+    exactly as in ``_race_pass``.
+
+    With fewer than two chunks, or when the shared token cannot be fetched, the
+    pass degrades to the serial ``_race_pass``.
+    """
+    attempts = {} if attempts is None else attempts
+    timed_out = set() if timed_out is None else timed_out
+    taken = {} if taken is None else taken
+    confirmed, held, rejected = [], [], []
+    primary = plans[0] if plans else None
+    candidates = []
+    if primary is not None:
+        window_start = max(time_minutes(target_start), time_minutes(primary["segments"][0][0]))
+        window_end = min(time_minutes(target_end), time_minutes(primary["segments"][-1][1]))
+        if window_start < window_end:
+            start_text = f"{window_start // 60:02d}:{window_start % 60:02d}"
+            end_text = f"{window_end // 60:02d}:{window_end % 60:02d}"
+            for chunk in fast_ordered_segments(start_text, end_text, covered,
+                                               priority_start, sprint_order):
+                key = (chunk[0], chunk[1], str(primary["roomid"]),
+                       str(primary["seatid"][0]))
+                if any((spans_overlap(chunk, pending) if sprint_order else chunk == pending)
+                       for pending, _plan, _result in deferred):
+                    continue
+                if key in tried:
+                    continue
+                candidates.append((chunk, key))
+    if len(candidates) < 2:
+        return _race_pass(client, plans, target_start, target_end, covered, captcha,
+                          target_day, emit, tried, deferred, on_success=on_success,
+                          submit_timeout=submit_timeout, priority_start=priority_start,
+                          attempts=attempts, timed_out=timed_out, taken=taken,
+                          sprint_order=sprint_order, prepared_token=prepared_token)
+    token, value = "", ""
+    try:
+        token, value = prepared_token or seat_page_token(
+            client, primary["roomid"], primary["seatid"][0])
+    except Exception:
+        token, value = "", ""
+    if not token or not value:
+        emit(json.dumps({"verify": "concurrent_degraded",
+                         "reason": "no_shared_token"}, ensure_ascii=True))
+        return _race_pass(client, plans, target_start, target_end, covered, captcha,
+                          target_day, emit, tried, deferred, on_success=on_success,
+                          submit_timeout=submit_timeout, priority_start=priority_start,
+                          attempts=attempts, timed_out=timed_out, taken=taken,
+                          sprint_order=sprint_order)
+    chunks = [chunk for chunk, _key in candidates]
+    for _chunk, key in candidates:
+        tried.add(key)
+    emit(json.dumps({"progress": "concurrent_firing", "chunks": len(chunks),
+                     "roomid": str(primary["roomid"]),
+                     "seatid": [str(primary["seatid"][0])],
+                     "submit_timeout": submit_timeout}, ensure_ascii=True))
+    for chunk in chunks:
+        slot = (chunk[0], chunk[1])
+        emit(json.dumps({"progress": "submitting", "plan_number": primary["plan"],
+                         "time": chunk, "roomid": primary["roomid"],
+                         "attempt": attempts.get(slot, 0) + 1,
+                         "timeout": submit_timeout}, ensure_ascii=True))
+    barrier = threading.Barrier(len(chunks))
+    results = [None] * len(chunks)
+    workers = [
+        threading.Thread(target=_fire_shared_submit,
+                         args=(client, chunk, primary["roomid"], primary["seatid"][0],
+                               token, value, captcha, submit_timeout, barrier,
+                               results, index))
+        for index, chunk in enumerate(chunks)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    for chunk, result in zip(chunks, results):
+        slot = (chunk[0], chunk[1])
+        next_attempt = attempts.get(slot, 0) + 1
+        if result.get("token_source"):
+            attempts[slot] = next_attempt
+        if result["outcome"] == "unknown":
+            timed_out.add(slot)
+            deferred.append((chunk, primary, result))
+            emit(json.dumps({"progress": "submit_timeout", "plan_number": primary["plan"],
+                             "time": chunk, "error": result.get("error")},
+                            ensure_ascii=True))
+            continue
+        if result.get("reason") == "seat_taken":
+            taken[slot] = taken.get(slot, 0) + 1
+        emit(json.dumps(_chunk_event(target_day, primary, chunk, result,
+                                     phase="race", attempt=next_attempt,
+                                     timeout=submit_timeout),
+                        ensure_ascii=True))
+        if result["success"] or result.get("reason") == "already_held":
+            if result["success"] and on_success is not None:
+                on_success()
+            covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+            if result["success"]:
+                confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+            else:
+                held.append((chunk, primary))
+        elif transient_submit_message(result.get("message")):
+            rejected.append((chunk, primary))
+    if len(plans) > 1:
+        covered, deferred, backup_confirmed, backup_held, backup_rejected = _race_pass(
+            client, plans[1:], target_start, target_end, covered, captcha,
+            target_day, emit, tried, deferred, on_success=on_success,
+            submit_timeout=submit_timeout, priority_start=priority_start,
+            attempts=attempts, timed_out=timed_out, taken=taken,
+            sprint_order=sprint_order)
+        confirmed.extend(backup_confirmed)
+        held.extend(backup_held)
+        rejected.extend(backup_rejected)
     return covered, deferred, confirmed, held, rejected
 
 
@@ -675,44 +1166,105 @@ def _reconcile_coverage(covered, plans, target_start, target_end, target_day,
     return covered
 
 
-def _plan_for_chunk(plans, chunk):
-    """First plan whose configured window contains *chunk* (primary plan first)."""
-    for plan in plans:
-        segments = plan.get("segments") or []
-        if segments and segments[0][0] <= chunk[0] and chunk[1] <= segments[-1][1]:
-            return plan
-    return plans[0]
+def _uncover_span(covered, chunk):
+    """Drop the coverage credited for *chunk* so it counts as missing again."""
+    span = (time_minutes(chunk[0]), time_minutes(chunk[1]))
+    covered[:] = [entry for entry in covered if entry != span]
+
+
+def _plans_for_chunk(plans, chunk):
+    """Plans whose configured window contains *chunk*, in configured order.
+
+    The primary plan spans the whole target, so it always matches first; backup
+    plans join the list only when their own range covers the chunk.  The caller
+    only passes chunks inside the primary window, so the ``[plans[0]]`` fallback
+    is purely defensive.
+    """
+    matches = [plan for plan in plans
+               if plan.get("segments")
+               and plan["segments"][0][0] <= chunk[0]
+               and chunk[1] <= plan["segments"][-1][1]]
+    return matches or [plans[0]]
+
+
+def _gap_fill_plans(plans, chunk, preferred_seats):
+    """Candidate plans for a gap fill, anchored on the seat already held.
+
+    Keeping the whole day on one seat is the goal, so a plan whose seat matches a
+    record this account already holds for the same day comes before the numbered
+    order (which would otherwise start over at the primary seat and split the day
+    across two seats).
+    """
+    candidates = _plans_for_chunk(plans, chunk)
+    return sorted(candidates,
+                  key=lambda plan: (str(plan["seatid"][0]) not in preferred_seats,
+                                    plan["plan"]))
 
 
 def fast_race(client, config, plans, target_start, target_end, target_day,
               emit=print, now_fn=dt.datetime.now, sleep_fn=time.sleep,
               on_success=None, submit_timeout=FAST_SUBMIT_TIMEOUT,
-              verify_timeout=VERIFY_TIMEOUT):
+              verify_timeout=VERIFY_TIMEOUT, gap_fill_until=None, sprint_order=None,
+              concurrent=False):
     """Sprint at the opening, then read the real reservations once and retry only those.
 
     ``submit_timeout``/``verify_timeout`` make the waiting configurable per account
-    (see ``submit_timeouts``): the submit wait defaults to 8s (12s for a patient
+    (see ``submit_timeouts``): the submit wait defaults to 18s (20s for a patient
     account), while the post-race check always waits ``VERIFY_TIMEOUT`` because
     it runs after the race and a false "check failed" is worse than the seconds
-    it costs.
+    it costs.  Retries wait ``RETRY_SUBMIT_TIMEOUT(_PATIENT)``: the school's
+    answer can take up to 18.7s, so a shorter cut-off only manufactures
+    "unknown" outcomes.
 
     Returns confirmed (start, end) minutes, or None when this run is too early for
     a sprint so the caller should use the legacy flow.  A chunk the school answered
     with "already held" is scheduling coverage only: it proves an overlap, not that
     the whole chunk is booked, so it is trusted for coverage only when no timed-out
-    submit overlaps it.  A 302 security rejection is retried once with a fresh
-    captcha after every other chunk has been fired.  Slots the final check proves
-    empty are retried once more after the server has recovered.
+    submit overlaps it *and* the record list shows the chunk covered — a reply with
+    no matching record hands the slot back for the retry pass (2026-11-30: two
+    accounts were told "already held" for 10:00-14:00 and held nothing).  A 302
+    security rejection is retried once with a fresh captcha after every other chunk
+    has been fired.  Slots the final check proves empty are retried once more after
+    the server has recovered, with a bounded backoff and a per-slot attempt cap.
+    With ``gap_fill_until`` set, the slots still empty are retried from the moment
+    the race ends, in short rounds, until that clock time.
+
+    With ``concurrent`` true the first round fires the primary plan's chunks
+    together instead of one after the other (see ``_concurrent_race_pass``);
+    everything after the first round is unchanged.
     """
     opening = sprint_opening(config)
     lead = sprint_window(opening, now_fn)
     if lead is not None and lead > SPRINT_WINDOW_MAX:
         return None
-    client.requests.seat_page_timeout = 10.0
+    client.requests.seat_page_timeout = SEAT_PAGE_TIMEOUT
     captcha = ""
+    prepared_token = None
     if lead is not None:
-        if lead > SPRINT_CAPTCHA_LEAD:
-            sleep_fn(lead - SPRINT_CAPTCHA_LEAD)
+        if lead > FAST_TOKEN_LEAD:
+            sleep_fn(lead - FAST_TOKEN_LEAD)
+        budget = (opening - now_fn()).total_seconds() - SPRINT_CAPTCHA_LEAD
+        if budget > 0:
+            # Only one page request before opening. Leave the alternate URL
+            # and normal timeout to the existing on-demand fallback.
+            primary = plans[0]
+            client.requests.seat_page_timeout = min(SEAT_PAGE_TIMEOUT, budget)
+            try:
+                token, value = client._get_page_token(
+                    client.url.format(primary["roomid"], primary["seatid"][0]),
+                    require_value=True)
+                if token and value:
+                    prepared_token = (token, value)
+            except Exception as exc:
+                emit(json.dumps({"progress": "token_prefetch_error",
+                                 "error": type(exc).__name__}))
+            finally:
+                client.requests.seat_page_timeout = SEAT_PAGE_TIMEOUT
+            emit(json.dumps({"progress": "token_prefetch",
+                             "ready": bool(prepared_token)}))
+        remaining = (opening - now_fn()).total_seconds()
+        if remaining > SPRINT_CAPTCHA_LEAD:
+            sleep_fn(remaining - SPRINT_CAPTCHA_LEAD)
         captcha = _solve_captcha(client)
         remaining = (opening - now_fn()).total_seconds()
         if remaining > 0:
@@ -723,22 +1275,43 @@ def fast_race(client, config, plans, target_start, target_end, target_day,
                      "roomid": str(plans[0]["roomid"]),
                      "captcha": bool(captcha),
                      "submit_timeout": submit_timeout,
-                     "verify_timeout": verify_timeout}, ensure_ascii=True))
+                     "verify_timeout": verify_timeout,
+                     "concurrent": bool(concurrent),
+                     "seat_page_timeout": SEAT_PAGE_TIMEOUT}, ensure_ascii=True))
+    set_log_phase("race")
 
-    covered, deferred, confirmed, held, rejected = _race_pass(
+    attempts, timed_out, taken = {}, set(), {}
+    race_pass = _concurrent_race_pass if concurrent else _race_pass
+    covered, deferred, confirmed, held, rejected = race_pass(
         client, plans, target_start, target_end, [], captcha, target_day, emit,
         set(), [], on_success=on_success, submit_timeout=submit_timeout,
-        priority_start=config.get("fastPriorityStart"))
+        priority_start=config.get("fastPriorityStart"),
+        attempts=attempts, timed_out=timed_out, taken=taken, sprint_order=sprint_order,
+        prepared_token=prepared_token)
     # After all initial slots have had a chance, prioritize reliable answers.
-    submit_timeout = 20.0 if submit_timeout >= PATIENT_SUBMIT_TIMEOUT else 15.0
-    client.requests.seat_page_timeout = 20.0
+    submit_timeout = (RETRY_SUBMIT_TIMEOUT_PATIENT
+                      if submit_timeout >= PATIENT_SUBMIT_TIMEOUT
+                      else RETRY_SUBMIT_TIMEOUT)
+    client.requests.seat_page_timeout = SEAT_PAGE_TIMEOUT_RETRY
     unknown_spans = [chunk for chunk, _plan, _result in deferred]
     # One read of the real reservations decides what actually landed; it runs after
     # every chunk has been fired, so it never delays the race itself.
-    records = current_reservations(
-        client, reservation_fid_enc(client, plans[0]["roomid"], target_day),
-        timeout=verify_timeout)
-    retry = []
+    records = None
+    fid_enc = None
+
+    def read_records(timeout=verify_timeout, refresh_fid=True):
+        """Read the school's record list: the only proof a slot is really booked."""
+        nonlocal records, fid_enc
+        if refresh_fid and (not sprint_order or not fid_enc):
+            fid_enc = reservation_fid_enc(client, plans[0]["roomid"], target_day)
+            if sprint_order and not fid_enc:
+                fid_enc = config.get("deptIdEnc")
+        records = current_reservations(client, fid_enc, timeout=timeout)
+        return records
+
+    set_log_phase("verify")
+    read_records()
+    blocked_retries = []
     if deferred:
         for chunk, plan, result in deferred:
             # Coverage of a timeslot does not identify the attempted seat.
@@ -753,10 +1326,11 @@ def fast_race(client, config, plans, target_start, target_end, target_day,
                 confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
                 if on_success is not None:
                     on_success()
-            elif records is None:
+            elif records is None or (sprint_order and not chunk_landed(chunk, target_day, records)):
                 result.update(outcome="unknown",
-                              message="提交超时，核对未成功（请在学习通查看预约记录）")
-                retry.append((chunk, plan))
+                              message="提交超时，预约记录待确认")
+                # An unavailable check cannot authorize another submission.
+                blocked_retries.append(chunk)
             else:
                 result.update(outcome="rejected",
                               message=("该时段已有其他座位预约，本次座位未确认"
@@ -772,35 +1346,93 @@ def fast_race(client, config, plans, target_start, target_end, target_day,
         for span in confirmed:
             if span not in covered:
                 covered.append(span)
+    if sprint_order:
+        emit(json.dumps({"verify": "race_coverage",
+                         "records_available": records is not None,
+                         "missing": uncovered_segments(target_start, target_end, confirmed)},
+                        ensure_ascii=True))
     # "当前时间段您已有预约" only proves an overlap.  When a timed-out submit could
     # explain that overlap, the rest of the chunk may still be free: do not credit
-    # the whole chunk as covered.
-    for chunk, _plan in held:
+    # the whole chunk as covered.  A held reply with no matching record in the
+    # account's own list is not a booking at all, so hand the slot back.
+    for chunk, plan in held:
         if any(spans_overlap(chunk, unknown) for unknown in unknown_spans):
             continue
         if span_covered(chunk, confirmed):
             continue
-        confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
-    for chunk, plan in retry:
-        start_minutes, end_minutes = time_minutes(chunk[0]), time_minutes(chunk[1])
-        # Skip a backup seat once this timeslot is already confirmed.  Retrying a
-        # slot that timed out again is still allowed: a different seat may work,
-        # but re-asking after "already held" only adds load during a slow opening.
-        if span_covered(chunk, confirmed):
+        if records is None:
+            _uncover_span(covered, chunk)
+            blocked_retries.append(chunk)
+            emit(json.dumps({"verify": "held_unavailable", "time": list(chunk)},
+                            ensure_ascii=True))
             continue
-        emit(json.dumps({"progress": "retry_unverified", "plan_number": plan["plan"],
-                         "time": chunk, "roomid": plan["roomid"]}, ensure_ascii=True))
-        result = submit_chunk(client, chunk, plan["roomid"], plan["seatid"][0],
-                              captcha, timeout=submit_timeout)
-        emit(json.dumps(_chunk_event(target_day, plan, chunk, result), ensure_ascii=True))
-        if result["success"] or result.get("reason") == "already_held":
-            # "Already held" after a timed-out submit means that submit landed:
-            # the account holds the timeslot even though the seat id may differ.
-            if on_success is not None:
-                on_success()
-            covered.append((start_minutes, end_minutes))
-            confirmed.append((start_minutes, end_minutes))
+        if records is not None and not chunk_landed(chunk, target_day, records):
+            _uncover_span(covered, chunk)
+            emit(json.dumps({"verify": "held_unconfirmed", "time": list(chunk),
+                             "seatid": [str(plan["seatid"][0])]}, ensure_ascii=True))
+            continue
+        confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+        if on_success is not None:
+            on_success()
+    pending_retries = []
+
+    def verify_pending_retries():
+        if not pending_retries:
+            return
+        read_records()
+        for chunk, roomid, seatid, result in pending_retries:
+            matching = [r for r in records or []
+                        if str(r.get("roomId", "")) == str(roomid)
+                        and str(r.get("seatNum", "")) == str(seatid)]
+            landed = records is not None and chunk_landed(chunk, target_day, matching)
+            emit(json.dumps({"verify": "retry_result", "time": chunk,
+                             "result": "confirmed" if landed else
+                             "unavailable" if records is None else "missing"},
+                            ensure_ascii=True))
+            if landed:
+                result.update(success=True, outcome="confirmed", reason=None,
+                              message="提交超时，核对后确认已生效")
+                covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                if on_success is not None:
+                    on_success()
+            elif records is None or sprint_order:
+                blocked_retries.append(chunk)
+        pending_retries.clear()
+        if records is not None:
+            reconciled = _reconcile_coverage(confirmed, plans, target_start, target_end,
+                                             target_day, records, emit)
+            for span in reconciled:
+                if span not in confirmed:
+                    confirmed.append(span)
+                if span not in covered:
+                    covered.append(span)
+
+    def checked_submit(client, chunk, roomid, seatid, captcha, timeout):
+        # Do not delay other slots. Read once only when an overlapping retry is
+        # about to be submitted, or after every other slot has had its chance.
+        if any(spans_overlap(chunk, pending[0]) for pending in pending_retries):
+            verify_pending_retries()
+        if any(spans_overlap(chunk, blocked) for blocked in blocked_retries):
+            return dict(success=False, outcome="unknown", reason=None,
+                        message="核对未成功，已停止该时段重复提交", reservation_id=None,
+                        elapsed_ms=0)
+        if not uncovered_segments(chunk[0], chunk[1], confirmed):
+            return dict(success=True, outcome="confirmed", reason=None, skipped=True,
+                        message="已核对预约记录，未重复提交", reservation_id=None,
+                        elapsed_ms=0)
+        slot = (chunk[0], chunk[1])
+        next_attempt = attempts.get(slot, 0) + 1
+        result = submit_chunk(client, chunk, roomid, seatid, captcha, timeout=timeout)
+        if result.get("token_source"):
+            attempts[slot] = next_attempt
+        if result.get("outcome") == "unknown":
+            timed_out.add(slot)
+            pending_retries.append((chunk, roomid, seatid, result))
+        return result
+
     if rejected:
+        set_log_phase("retry")
         try:
             # A 302 is a one-shot security-token rejection, so the slot certainly
             # did not land.  Retry it only here, after every primary/backup chunk,
@@ -808,20 +1440,34 @@ def fast_race(client, config, plans, target_start, target_end, target_day,
             fresh_captcha = _solve_captcha(client) if client.enable_slider else ""
             if client.enable_slider and not fresh_captcha:
                 fresh_captcha = captcha
-            for chunk, plan in rejected[:2]:
+            # A shared token can expire for every concurrent chunk.
+            retried_slots = set()
+            for chunk, plan in rejected:
+                slot = (chunk[0], chunk[1])
+                if slot in retried_slots or any(spans_overlap(chunk, pending)
+                                                for pending in unknown_spans):
+                    continue
+                retried_slots.add(slot)
                 if records is not None and chunk_landed(chunk, target_day, records):
                     continue
                 if span_covered(chunk, confirmed):
                     continue
+                if attempts.get(slot, 0) >= MAX_CHUNK_SUBMIT_ATTEMPTS:
+                    continue
                 emit(json.dumps({"progress": "retry_rejected",
                                  "plan_number": plan["plan"], "time": chunk,
-                                 "roomid": plan["roomid"]}, ensure_ascii=True))
-                result = submit_chunk(client, chunk, plan["roomid"],
+                                 "roomid": plan["roomid"],
+                                 "attempt": attempts.get(slot, 0) + 1,
+                                 "timeout": submit_timeout}, ensure_ascii=True))
+                result = checked_submit(client, chunk, plan["roomid"],
                                       plan["seatid"][0], fresh_captcha,
                                       timeout=submit_timeout)
-                emit(json.dumps(_chunk_event(target_day, plan, chunk, result),
+                emit(json.dumps(_chunk_event(target_day, plan, chunk, result,
+                                             phase="retry_rejected",
+                                             attempt=attempts.get(slot),
+                                             timeout=submit_timeout),
                                 ensure_ascii=True))
-                if result["success"]:
+                if result["success"] and not result.get("skipped"):
                     if on_success is not None:
                         on_success()
                     covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
@@ -841,29 +1487,276 @@ def fast_race(client, config, plans, target_start, target_end, target_day,
             fresh_captcha = _solve_captcha(client)
             if fresh_captcha:
                 captcha = fresh_captcha
+        # Existing pending slots go last, so a same-slot verification never
+        # holds up the other missing slots.
+        missing.sort(key=lambda chunk: any(spans_overlap(chunk, p[0])
+                                           for p in pending_retries))
+        set_log_phase("retry")
+        backoff_done = set()
         for chunk in missing:
-            plan = _plan_for_chunk(plans, chunk)
-            emit(json.dumps({"progress": "retry_missing", "plan_number": plan["plan"],
-                             "time": chunk, "roomid": plan["roomid"]},
+            slot = (chunk[0], chunk[1])
+            if span_covered(chunk, confirmed):
+                continue
+            if any(spans_overlap(chunk, pending) for pending in blocked_retries):
+                continue
+            if attempts.get(slot, 0) >= MAX_CHUNK_SUBMIT_ATTEMPTS:
+                emit(json.dumps({"verify": "attempt_cap", "time": list(chunk),
+                                 "attempts": attempts.get(slot, 0),
+                                 "limit": MAX_CHUNK_SUBMIT_ATTEMPTS},
+                                ensure_ascii=True))
+                continue
+            if slot in timed_out and slot not in backoff_done:
+                # The cut-off does not mean the submit failed: it may still be
+                # queued.  Give the server a few seconds to answer it before
+                # queueing a duplicate behind it (2026-12-02: 40s of back-to-back
+                # retries on one slot while the other seats were taken).
+                backoff_done.add(slot)
+                emit(json.dumps({"progress": "retry_backoff", "time": list(chunk),
+                                 "seconds": SUBMIT_RETRY_BACKOFF}, ensure_ascii=True))
+                sleep_fn(SUBMIT_RETRY_BACKOFF)
+            for plan in _plans_for_chunk(plans, chunk):
+                if span_covered(chunk, confirmed):
+                    break
+                if any(spans_overlap(chunk, pending) for pending in blocked_retries):
+                    break
+                if taken.get(slot, 0) >= MAX_CHUNK_SEAT_TAKEN:
+                    emit(json.dumps({"verify": "seat_taken_stop", "time": list(chunk),
+                                     "seat_taken": taken.get(slot, 0)},
+                                    ensure_ascii=True))
+                    break
+                if attempts.get(slot, 0) >= MAX_CHUNK_SUBMIT_ATTEMPTS:
+                    emit(json.dumps({"verify": "attempt_cap", "time": list(chunk),
+                                     "attempts": attempts.get(slot, 0),
+                                     "limit": MAX_CHUNK_SUBMIT_ATTEMPTS},
+                                    ensure_ascii=True))
+                    break
+                emit(json.dumps({"progress": "retry_missing",
+                                 "plan_number": plan["plan"], "time": chunk,
+                                 "roomid": plan["roomid"],
+                                 "attempt": attempts.get(slot, 0) + 1,
+                                 "timeout": submit_timeout}, ensure_ascii=True))
+                result = checked_submit(client, chunk, plan["roomid"],
+                                      plan["seatid"][0], captcha,
+                                      timeout=submit_timeout)
+                if (not result["success"] and result.get("reason") != "already_held"
+                        and transient_submit_message(result.get("message"))
+                        and client.enable_slider):
+                    fresh_captcha = _solve_captcha(client)
+                    if fresh_captcha and fresh_captcha != captcha:
+                        captcha = fresh_captcha
+                        result = checked_submit(client, chunk, plan["roomid"],
+                                              plan["seatid"][0], captcha,
+                                              timeout=submit_timeout)
+                if result.get("reason") == "seat_taken":
+                    taken[slot] = taken.get(slot, 0) + 1
+                emit(json.dumps(_chunk_event(target_day, plan, chunk, result,
+                                             phase="retry",
+                                             attempt=attempts.get(slot),
+                                             timeout=submit_timeout),
+                                ensure_ascii=True))
+                if result.get("skipped"):
+                    # A pending retry just confirmed the slot is already held.
+                    break
+                if result["success"]:
+                    if on_success is not None:
+                        on_success()
+                    covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                    confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                    break
+                if result.get("reason") == "already_held":
+                    # The same trap as in the race pass: a held reply can come from
+                    # a submit that never committed.  Only the record list decides,
+                    # and an unproven slot moves on to the next backup seat.
+                    current = read_records()
+                    if current is None:
+                        blocked_retries.append(chunk)
+                        emit(json.dumps({"verify": "held_unavailable", "time": list(chunk)},
+                                        ensure_ascii=True))
+                        break
+                    if current is not None and not chunk_landed(chunk, target_day, current):
+                        emit(json.dumps({"verify": "held_unconfirmed", "time": list(chunk),
+                                         "seatid": [str(plan["seatid"][0])]},
+                                        ensure_ascii=True))
+                        continue
+                    if on_success is not None:
+                        on_success()
+                    covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                    confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                    break
+    verify_pending_retries()
+
+    if sprint_order:
+        missing = uncovered_segments(target_start, target_end, confirmed)
+        deadline = dt.datetime.combine(now_fn().date(), LATE_VERIFY_UNTIL)
+        budget = (deadline - now_fn()).total_seconds()
+        if missing and fid_enc and budget > verify_timeout:
+            delay = min(LATE_VERIFY_DELAY, budget - verify_timeout)
+            emit(json.dumps({"progress": "late_verify_wait", "seconds": delay,
+                             "missing": missing}, ensure_ascii=True))
+            sleep_fn(delay)
+            remaining = (deadline - now_fn()).total_seconds()
+            if remaining > 0:
+                set_log_phase("verify")
+                checked = read_records(timeout=min(verify_timeout, remaining), refresh_fid=False)
+                if checked is not None:
+                    verification_day = dt.date.fromisoformat(str(target_day))
+                    for record in checked:
+                        span = _record_span(record, verification_day)
+                        if span is not None and span not in confirmed:
+                            confirmed.append(span)
+                    if (on_success is not None and
+                            missing != uncovered_segments(target_start, target_end, confirmed)):
+                        on_success()
+                emit(json.dumps({"verify": "late_result",
+                                 "result": "checked" if checked is not None else "unavailable",
+                                 "missing": uncovered_segments(target_start, target_end, confirmed)},
+                                ensure_ascii=True))
+        for span in confirmed:
+            if span not in covered:
+                covered.append(span)
+        # Until 2026-12-07 a sprint account stopped here: the late check only
+        # *reported* the missing chunk, so one timed-out submit meant the slot
+        # stayed empty until the 22:30 transfer (four runs in a row).  The fill
+        # below is the only safe retry for these accounts, because it re-reads the
+        # record list before every round and so never re-sends a submit that
+        # already landed.  Without ``gapFillUntil`` the old behaviour is kept.
+        if gap_fill_until is None:
+            return confirmed
+
+    def fill_gaps():
+        """Fill the slots the burst left empty, starting immediately.
+
+        The school's submit queue keeps draining for a couple of minutes after the
+        opening, so this phase begins as soon as the race ends and retries the gaps
+        every ``GAP_FILL_ROUND_BACKOFF`` seconds until ``gap_fill_until`` (22:10 by
+        default) or until nothing is missing.  Starting immediately is the point:
+        the slots the burst missed are the ones other people take next, so a fixed
+        late hour would only arrive after the seats are gone.  Each round re-reads
+        the record list first (a timed-out submit may have landed) and candidates
+        start with the seat this account already holds, so a day that lost one
+        chunk ends up on a single seat instead of two.
+        """
+        if records is None or gap_fill_until is None:
+            return
+        deadline = dt.datetime.combine(now_fn().date(), gap_fill_until)
+        hard_stop = now_fn() + dt.timedelta(seconds=GAP_FILL_MAX_SECONDS)
+        if hard_stop < deadline:
+            deadline = hard_stop
+        if now_fn() >= deadline:
+            emit(json.dumps({"verify": "gap_fill_skipped", "reason": "past_deadline",
+                             "until": deadline.strftime("%H:%M")}, ensure_ascii=True))
+            return
+        if not uncovered_segments(target_start, target_end, covered):
+            return
+        set_log_phase("gap_fill")
+        attempts, taken = {}, {}
+        filled, landed, rounds = [], [], 0
+        while rounds < GAP_FILL_MAX_ROUNDS:
+            if rounds:
+                remaining = (deadline - now_fn()).total_seconds()
+                if remaining <= 1.0:
+                    break
+                sleep_fn(min(GAP_FILL_ROUND_BACKOFF, remaining))
+            rounds += 1
+            if read_records() is None:
+                emit(json.dumps({"verify": "gap_fill_unavailable"}, ensure_ascii=True))
+                break
+            before = uncovered_segments(target_start, target_end, covered)
+            _reconcile_coverage(confirmed, plans, target_start, target_end, target_day,
+                                records, emit)
+            for span in confirmed:
+                if span not in covered:
+                    covered.append(span)
+            gaps = uncovered_segments(target_start, target_end, covered)
+            for chunk in before:
+                if span_covered(chunk, covered) and list(chunk) not in landed:
+                    # Missing at the round's start, held by the school now: a
+                    # timed-out submit landed late. Never submit it again.
+                    landed.append(list(chunk))
+            emit(json.dumps({"progress": "gap_fill_round", "round": rounds,
+                             "missing": [list(chunk) for chunk in gaps]},
                             ensure_ascii=True))
-            result = submit_chunk(client, chunk, plan["roomid"], plan["seatid"][0],
-                                  captcha, timeout=submit_timeout)
-            if (not result["success"] and result.get("reason") != "already_held"
-                    and transient_submit_message(result.get("message"))
-                    and client.enable_slider):
-                fresh_captcha = _solve_captcha(client)
-                if fresh_captcha and fresh_captcha != captcha:
-                    captcha = fresh_captcha
+            if not gaps or now_fn() >= deadline:
+                break
+            # A slot that already used its attempts or kept answering "seat taken"
+            # will not change by waiting another round; stop instead of idling.
+            actionable = [chunk for chunk in gaps
+                          if attempts.get((chunk[0], chunk[1]), 0) < GAP_FILL_MAX_ATTEMPTS
+                          and taken.get((chunk[0], chunk[1]), 0) < MAX_CHUNK_SEAT_TAKEN]
+            if not actionable:
+                break
+            preferred = {str(record.get("seatNum")) for record in records or []
+                         if str(record.get("roomId", "")) in
+                         {str(plan["roomid"]) for plan in plans}}
+            fresh_captcha = _solve_captcha(client) if client.enable_slider else captcha
+            if client.enable_slider and not fresh_captcha:
+                emit(json.dumps({"verify": "gap_fill_no_captcha"}, ensure_ascii=True))
+                break
+            captcha_used = fresh_captcha or captcha
+            for chunk in actionable:
+                slot = (chunk[0], chunk[1])
+                if span_covered(chunk, confirmed):
+                    continue
+                for plan in _gap_fill_plans(plans, chunk, preferred):
+                    if now_fn() >= deadline or span_covered(chunk, confirmed):
+                        break
+                    if attempts.get(slot, 0) >= GAP_FILL_MAX_ATTEMPTS:
+                        break
+                    if taken.get(slot, 0) >= MAX_CHUNK_SEAT_TAKEN:
+                        break
+                    emit(json.dumps({"progress": "gap_fill", "round": rounds,
+                                     "plan_number": plan["plan"], "time": list(chunk),
+                                     "roomid": plan["roomid"],
+                                     "seatid": [str(plan["seatid"][0])],
+                                     "timeout": GAP_FILL_SUBMIT_TIMEOUT},
+                                    ensure_ascii=True))
                     result = submit_chunk(client, chunk, plan["roomid"],
-                                          plan["seatid"][0], captcha,
-                                          timeout=submit_timeout)
-            emit(json.dumps(_chunk_event(target_day, plan, chunk, result),
-                            ensure_ascii=True))
-            if result["success"] or result.get("reason") == "already_held":
-                if on_success is not None:
-                    on_success()
-                covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
-                confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                                          plan["seatid"][0], captcha_used,
+                                          timeout=GAP_FILL_SUBMIT_TIMEOUT)
+                    if result.get("token_source"):
+                        attempts[slot] = attempts.get(slot, 0) + 1
+                    emit(json.dumps(_chunk_event(target_day, plan, chunk, result,
+                                                 phase="gap_fill",
+                                                 attempt=attempts.get(slot),
+                                                 timeout=GAP_FILL_SUBMIT_TIMEOUT),
+                                    ensure_ascii=True))
+                    if result["success"]:
+                        if on_success is not None:
+                            on_success()
+                        covered.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                        confirmed.append((time_minutes(chunk[0]), time_minutes(chunk[1])))
+                        filled.append(list(chunk))
+                        break
+                    if result.get("outcome") == "unknown":
+                        # Still queued server-side: the next round's record read
+                        # decides, and a second seat would only double-book it.
+                        break
+                    if result.get("reason") != "seat_taken":
+                        break
+                    taken[slot] = taken.get(slot, 0) + 1
+            # Stop before the next round's wait when nothing left can change.
+            remaining_gaps = uncovered_segments(target_start, target_end, covered)
+            if not remaining_gaps:
+                break
+            if not any(attempts.get((chunk[0], chunk[1]), 0) < GAP_FILL_MAX_ATTEMPTS
+                       and taken.get((chunk[0], chunk[1]), 0) < MAX_CHUNK_SEAT_TAKEN
+                       for chunk in remaining_gaps):
+                break
+        missing = [[chunk[0], chunk[1]] for chunk in uncovered_segments(
+            target_start, target_end, covered)]
+        emit(json.dumps({"progress": "gap_fill_done", "rounds": rounds,
+                         "landed": landed, "gained": filled,
+                         "missing": missing}, ensure_ascii=True))
+        set_log_phase("verify")
+
+    try:
+        fill_gaps()
+    except Exception as error:
+        # The burst already booked most of the day; a failure in the fill must
+        # never abort the run and lose the status/provenance it earned.
+        emit(json.dumps({"verify": "gap_fill_error",
+                         "error": type(error).__name__}, ensure_ascii=True))
+        set_log_phase("verify")
     return confirmed
 
 
@@ -976,10 +1869,15 @@ def uncovered_segments(start, end, covered):
                                           f"{gap_end // 60:02d}:{gap_end % 60:02d}")]
 
 
-def fast_ordered_segments(start, end, covered, priority_start=None):
+def fast_ordered_segments(start, end, covered, priority_start=None, sprint_order=None):
     """Move the configured starting slot first, preserving the remaining order."""
-    segments = list(reversed(uncovered_segments(start, end, covered)))
-    if priority_start:
+    segments = uncovered_segments(start, end, covered)
+    if sprint_order == "afternoon_first":
+        return sorted(segments, key=lambda chunk: chunk[0] != "14:00")
+    if sprint_order == "earliest_first":
+        return segments
+    segments.reverse()
+    if priority_start and sprint_order is None:
         segments.sort(key=lambda chunk: chunk[0] != priority_start)
     return segments
 
@@ -1047,9 +1945,11 @@ def trace_http_timings(session):
                     entry["status"] = response.status_code
                 if error_type:
                     entry["error"] = error_type
-                print(json.dumps(entry, ensure_ascii=True), flush=True)
-            print(json.dumps({"retry": "temporary access failure", "attempt": attempt},
-                             ensure_ascii=True), flush=True)
+                with _LOG_LOCK:
+                    print(json.dumps(entry, ensure_ascii=True), flush=True)
+            with _LOG_LOCK:
+                print(json.dumps({"retry": "temporary access failure", "attempt": attempt},
+                                 ensure_ascii=True), flush=True)
             time.sleep(min(0.5 * attempt, 3, max(0, deadline - time.monotonic())))
 
     session.request = timed_request
@@ -1224,6 +2124,7 @@ def ensure_holiday_calendar(target_day, emit=emit_line):
 
 
 def main():
+    install_log_stamps()
     parser = argparse.ArgumentParser()
     parser.add_argument("-u", "--user")
     parser.add_argument("--check-only", action="store_true")
@@ -1293,6 +2194,8 @@ def main():
             try:
                 if (args.account is not None and not args.check_only and
                         config.get("autoCancelOtherOnSuccess") is True and len(users) == 2
+                        and not (scheduled and any(fast_mode(account) and fast_sprint_order(account)
+                                                   for account in users))
                         and not race):
                     with scheduled_account_guard(args.user, target_day, user["username"]) as (other_won, mark_success):
                         if other_won:
@@ -1369,6 +2272,7 @@ def run_account(args, config, user, on_success=None, outcome=None):
     and ``skipped`` names the reason when nothing was submitted.
     """
     notes = outcome if outcome is not None else {}
+    sprint_order = fast_sprint_order(user)
     overrides = {key: value for key in ("roomid", "seatid", "start", "end")
                  if (value := getattr(args, key)) is not None}
     today = dt.date.today()
@@ -1396,17 +2300,24 @@ def run_account(args, config, user, on_success=None, outcome=None):
             start_text = f"{window_start // 60:02d}:{window_start % 60:02d}"
             end_text = f"{window_end // 60:02d}:{window_end % 60:02d}"
             segments = (fast_ordered_segments(start_text, end_text, [],
-                                               config.get("fastPriorityStart"))
+                                               config.get("fastPriorityStart"), sprint_order)
                         if fast else
                         ordered_uncovered_segments(start_text, end_text, [],
                                                    evening_first and plan["roomid"] == CLASSIC_ROOM_ID))
             attempt_order.append({"plan": plan["plan"], "segments": segments})
+        # The preview must mirror the real run: since 2026-12-07 the fill also runs
+        # for sprint accounts, so ``sprint_order`` no longer suppresses it.
+        gap_fill = gap_fill_deadline(user, config)
         print(json.dumps({"plans": plans, "targetDate": str(target_day),
                           "weekday": target_day.strftime("%A"),
                           "attemptOrder": attempt_order,
                           "sprint": "fast" if fast else "preheated",
+                          "fastSprintOrder": sprint_order if fast else None,
+                          "concurrentSprint": bool(concurrent_sprint(user)),
+                          "lateVerifyUntil": "22:10" if fast and sprint_order else None,
                           "submitTimeout": submit_timeouts(user)[0],
                           "verifyTimeout": submit_timeouts(user)[1],
+                          "gapFillUntil": gap_fill.strftime("%H:%M") if gap_fill else None,
                           "holiday": holiday_calendar.name(target_day),
                           "adjustment": adjustment,
                           "decision": decision,
@@ -1462,12 +2373,17 @@ def run_account(args, config, user, on_success=None, outcome=None):
     # Account 1 opts into the fast sprint: one fresh token per chunk, fired right
     # after the opening; other accounts keep the legacy preheated-token flow.
     fast_sprint = fast_mode(user) and client.reserve_next_day
+    if concurrent_sprint(user) and not fast_sprint:
+        print(json.dumps({"warning": "concurrentSprint 需要 fastSprint 才会生效，"
+                                     "本账号未启用 fastSprint"},
+                         ensure_ascii=True), file=sys.stderr, flush=True)
     if fast_sprint:
         # One submit carries one single-use token: an internal retry only burns
         # seconds and comes back as "页面停留过久(302)". Set the cap *before* the
         # tracer wraps the session, so even the first submit is capped.
         client.requests.temporary_retry_attempts = 1
     trace_http_timings(client.requests)
+    set_log_phase("login")
     print(json.dumps({"progress": "logging_in", "date": str(target_day)}, ensure_ascii=True), flush=True)
     login_ok, message = login_with_retry(client, user, config, fast_sprint)
     if not login_ok:
@@ -1479,6 +2395,7 @@ def run_account(args, config, user, on_success=None, outcome=None):
     import scheduled_provenance as provenance
     provenance_before = None
     provenance_attempts = []
+    fid = None
     if not args.today:
         try:
             fid = (reservation_fid_enc(client, plans[0]["roomid"], target_day)
@@ -1506,23 +2423,41 @@ def run_account(args, config, user, on_success=None, outcome=None):
         if is_submit:
             submit_response = response
             try:
-                if response.json().get("success") is True and attempt is not None:
-                    provenance_attempts.append(attempt)
+                payload = response.json()
             except (ValueError, AttributeError):
-                pass
+                payload = {}
+            # A success *or* "already held" answer both mean the record list will
+            # show this chunk, so the submit counts as evidence.  Waiting for
+            # ``success`` alone dropped every submit that the transport retried
+            # internally and then answered "already held": on 2026-12-07 that
+            # submit created record 205130267 on seat 149, provenance stayed
+            # empty, and the 22:30 transfer skipped.  A plain rejection (seat
+            # taken, window not open) must still record nothing, or the transfer
+            # could claim a record this run did not create.
+            if attempt is not None and (payload.get("success") is True
+                                        or seat_held_message(str(payload.get("msg") or ""))):
+                provenance_attempts.append(attempt)
         return response
 
     client.requests.post = capture_submit
     target_start = plans[0]["segments"][0][0]
     target_end = plans[0]["segments"][-1][1]
     covered = None
+    # Align the sprint to the school server's own clock.  The local clock is
+    # free-running (w32time is off) and can drift ahead, which makes an
+    # uncorrected sprint fire before the room actually opens.
+    clock_offset()
     if fast_sprint:
         submit_timeout, verify_timeout = submit_timeouts(user)
         covered = fast_race(client, config, plans, target_start, target_end, target_day,
                             on_success=on_success, submit_timeout=submit_timeout,
-                            verify_timeout=verify_timeout)
+                            verify_timeout=verify_timeout,
+                            gap_fill_until=gap_fill_deadline(user, config),
+                            sprint_order=sprint_order,
+                            concurrent=concurrent_sprint(user))
     if covered is None:
         covered = []
+        held_unavailable = []
         prepared = None
         if client.reserve_next_day:
             prepared = prepare_sprint(client, plans, evening_first, target_start,
@@ -1546,6 +2481,8 @@ def run_account(args, config, user, on_success=None, outcome=None):
             for start, end in ordered_uncovered_segments(
                     start_text, end_text, covered,
                     evening_first and plan["roomid"] == CLASSIC_ROOM_ID):
+                if any(spans_overlap([start, end], chunk) for chunk in held_unavailable):
+                    continue
                 print(json.dumps({"progress": "submitting", "plan_number": plan["plan"],
                                   "time": [start, end], "roomid": plan["roomid"]}, ensure_ascii=True), flush=True)
                 use_prepared = (prepared is not None and not prepared["used"]
@@ -1598,10 +2535,30 @@ def run_account(args, config, user, on_success=None, outcome=None):
                     result["attempts"] = list(client.submit_attempts)
                 result["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
                 print(json.dumps(result, ensure_ascii=True), flush=True)
-                if result["success"] or result.get("reason") == "already_held":
+                if result["success"]:
                     if on_success is not None:
                         on_success()
                     covered.append((time_minutes(start), time_minutes(end)))
+                elif result.get("reason") == "already_held":
+                    # Same rule as the sprint: the record list has to show the
+                    # booking, otherwise the slot stays missing and the next plan
+                    # (backup seat) gets its chance.
+                    fid_enc = fid or reservation_fid_enc(client, plan["roomid"], target_day)
+                    held_now = current_reservations(client, fid_enc, timeout=10)
+                    if held_now is not None and not chunk_landed([start, end], target_day,
+                                                                 held_now):
+                        print(json.dumps({"verify": "held_unconfirmed",
+                                          "time": [start, end],
+                                          "seatid": [str(plan["seatid"][0])]},
+                                         ensure_ascii=True), flush=True)
+                    elif held_now is not None:
+                        if on_success is not None:
+                            on_success()
+                        covered.append((time_minutes(start), time_minutes(end)))
+                    else:
+                        print(json.dumps({"verify": "held_unavailable",
+                                          "time": [start, end]}, ensure_ascii=True), flush=True)
+                        held_unavailable.append([start, end])
     if not args.today:
         try:
             after = current_reservations(client, fid, timeout=10) if provenance_before is not None else None

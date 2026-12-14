@@ -34,6 +34,7 @@ class FakeSchool:
         self.next_id = 100
         self.cancelled = []
         self.submitted = []
+        self.prepared = []
         self.fail_cancel = set()
         self.fail_submit = set()  # (username, seat, chunk start) that must fail
         self.fail_then_unavailable = False
@@ -62,8 +63,10 @@ class FakeSchool:
         start, end = epoch(DAY, chunk[0]), epoch(DAY, chunk[1])
         return record["startTime"] < end and start < record["endTime"]
 
-    def submit(self, client, chunk, roomid, seat, captcha="", timeout=None):
+    def submit(self, client, chunk, roomid, seat, captcha="", timeout=None,
+               prepared_token=None):
         self.submitted.append((client.username, str(seat), chunk[0], chunk[1]))
+        self.prepared.append(bool(prepared_token))
         if (client.username, str(seat), chunk[0]) in self.fail_submit:
             if self.fail_then_unavailable:
                 # Simulate a network drop right after the failed submit: the
@@ -260,6 +263,64 @@ class DecisionTests(TransferTestBase):
         self.assertEqual([record["id"] for record in self.school.records],
                          [account1["id"]])
 
+    def test_fragmented_complete_target_is_replaced_by_single_source_record(self):
+        first = self.school.add("u1", "11031", "144", "11:00", "15:00")
+        second = self.school.add("u1", "11031", "155", "15:00", "19:00")
+        third = self.school.add("u1", "11031", "144", "19:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "22:00")
+        result = self.run_transfer()
+        self.assertEqual(result["mode"], "transfer")
+        self.assertEqual(result["result"], "complete")
+        self.assertIn("原是分段约满", result["message"])
+        self.assertEqual({item[1] for item in self.school.cancelled},
+                         {str(first["id"]), str(second["id"]),
+                          str(third["id"]), str(source["id"])})
+        self.assertEqual([item[2:] for item in self.school.submitted],
+                         [("11:00", "15:00"), ("15:00", "19:00"),
+                          ("19:00", "22:00")])
+        self.assertEqual(self.school.records_of("u2"), [])
+        held = sorted(record_span(record) for record in self.school.records_of("u1"))
+        self.assertEqual(held[0][0], epoch(DAY, "11:00"))
+        self.assertEqual(held[-1][1], epoch(DAY, "22:00"))
+        self.assertEqual({record["seatNum"] for record in self.school.records_of("u1")},
+                         {"142"})
+
+    def test_fragmented_target_stays_when_source_is_also_fragmented(self):
+        self.school.add("u1", "11031", "144", "11:00", "15:00")
+        self.school.add("u1", "11031", "155", "15:00", "22:00")
+        self.school.add("u2", "11031", "142", "11:00", "15:00")
+        self.school.add("u2", "11031", "145", "15:00", "22:00")
+        result = self.run_transfer()
+        self.assertEqual(result["mode"], "cancel_source")
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.submitted, [])
+        self.assertEqual(len(self.school.records_of("u1")), 2)
+        self.assertEqual(self.school.records_of("u2"), [])
+
+    def test_consolidation_is_skipped_without_evidence_for_account1_fragments(self):
+        self.school.add("u2", "11031", "142", "11:00", "22:00")
+        self.seed_evidence()
+        self.school.add("u1", "11031", "144", "11:00", "15:00")
+        self.school.add("u1", "11031", "155", "15:00", "22:00")
+        result = self.run_transfer(seed_evidence=False)
+        self.assertEqual(result["result"], "skipped")
+        self.assertEqual(self.school.cancelled, [])
+        self.assertEqual(self.school.submitted, [])
+
+    def test_check_only_plan_for_consolidation(self):
+        self.school.add("u1", "11031", "144", "11:00", "15:00")
+        self.school.add("u1", "11031", "155", "15:00", "22:00")
+        self.school.add("u2", "11031", "142", "11:00", "22:00")
+        result = self.run_transfer(check_only=True)
+        plan = next(event for event in self.parsed_events()
+                    if event.get("transfer") == "plan")
+        self.assertEqual(plan["mode"], "transfer")
+        self.assertEqual(len(plan["cancels"]), 3)
+        self.assertEqual(len(plan["books"]), 3)
+        self.assertIn("分段约满", result["message"])
+        self.assertEqual(self.school.cancelled, [])
+        self.assertEqual(self.school.submitted, [])
+
     def test_account2_complete_moves_every_record_to_account1(self):
         account2 = self.school.add("u2", "11031", "142", "11:00", "22:00")
         result = self.run_transfer()
@@ -289,15 +350,17 @@ class DecisionTests(TransferTestBase):
         # cancelled first; the submits therefore only come from u1.
         self.assertEqual({item[0] for item in self.school.submitted}, {"u1"})
 
-    def test_partial_source_is_not_cancelled_even_when_target_complete(self):
-        """Only a fully booked scheduled source can enable transfer actions."""
-        self.school.add("u1", "11031", "144", "11:00", "22:00")
+    def test_partial_source_is_cancelled_when_target_complete(self):
+        """Account 1 complete -> account 2's records are cancelled even when partial."""
+        account1 = self.school.add("u1", "11031", "144", "11:00", "22:00")
         account2 = self.school.add("u2", "11031", "142", "11:00", "15:00")
         result = self.run_transfer()
-        self.assertEqual(result["mode"], "none")
-        self.assertEqual(result["result"], "skipped")
-        self.assertEqual(self.school.cancelled, [])
+        self.assertEqual(result["mode"], "cancel_source")
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.cancelled, [("u2", str(account2["id"]))])
         self.assertEqual(self.school.submitted, [])
+        self.assertEqual([record["id"] for record in self.school.records],
+                         [account1["id"]])
 
     def test_cross_window_target_record_keeps_its_outside_part(self):
         """A cancelled whole record must not lose the part outside the window."""
@@ -315,15 +378,16 @@ class DecisionTests(TransferTestBase):
         self.run_transfer(check_only=True)
         self.assertFalse((Path(self.temp.name) / transfer.TRANSFER_STATE).exists())
 
-    def test_incomplete_account2_makes_no_changes(self):
+    def test_partial_account2_fills_target_gap(self):
+        """A partial source now fills the target's gap instead of doing nothing."""
         account2 = self.school.add("u2", "11031", "142", "11:00", "15:00")
         result = self.run_transfer()
-        self.assertEqual(result["mode"], "none")
-        self.assertEqual(result["result"], "skipped")
-        self.assertEqual(self.school.cancelled, [])
-        self.assertEqual(self.school.submitted, [])
-        self.assertEqual([record["id"] for record in self.school.records],
-                         [account2["id"]])
+        self.assertEqual(result["mode"], "fill_gaps")
+        self.assertEqual(result["result"], "partial")
+        self.assertEqual(self.school.cancelled, [("u2", str(account2["id"]))])
+        held1 = [record_span(record) for record in self.school.records_of("u1")]
+        self.assertEqual(held1, [(epoch(DAY, "11:00"), epoch(DAY, "15:00"))])
+        self.assertEqual(self.school.records_of("u2"), [])
 
     def test_nothing_booked_makes_no_changes(self):
         result = self.run_transfer()
@@ -387,26 +451,418 @@ class DecisionTests(TransferTestBase):
         self.assertEqual(result["result"], "complete")
 
 
+class RebookSafetyTests(TransferTestBase):
+    """2026-12-02: the seat sat unheld for 17.6s between cancel and re-book."""
+
+    def test_the_first_rebooking_token_is_prepared_before_the_cancel(self):
+        order = []
+        self.school.add("u1", "11031", "144", "15:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "18:00")
+        original_cancel = self.school.cancel
+
+        def cancel(client, record_id):
+            order.append("cancel")
+            return original_cancel(client, record_id)
+
+        def prefetch(*_args, **_kwargs):
+            order.append("prefetch")
+            return "token", "value"
+
+        with mock.patch.object(transfer, "seat_page_token", side_effect=prefetch), \
+                mock.patch.object(transfer, "cancel_reservation", side_effect=cancel):
+            result = self.run_transfer()
+        self.assertEqual(result["mode"], "fill_gaps")
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.cancelled[0], ("u2", str(source["id"])))
+        self.assertLess(order.index("prefetch"), order.index("cancel"))
+        # The prepared token is used for the very first submit after the cancel.
+        self.assertTrue(self.school.prepared[0])
+        self.assertFalse(any(self.school.prepared[1:]))
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "15:00"), epoch(DAY, "18:00"))])
+
+    def test_transfer_mode_prepares_the_outside_rebooking_too(self):
+        order = []
+        self.school.add("u1", "11031", "144", "11:00", "15:00")   # partial target
+        self.school.add("u2", "11031", "142", "10:00", "22:00")   # crosses the window
+        original_cancel = self.school.cancel
+
+        def cancel(client, record_id):
+            order.append("cancel")
+            return original_cancel(client, record_id)
+
+        def prefetch(*_args, **_kwargs):
+            order.append("prefetch")
+            return "token", "value"
+
+        with mock.patch.object(transfer, "seat_page_token", side_effect=prefetch), \
+                mock.patch.object(transfer, "cancel_reservation", side_effect=cancel):
+            result = self.run_transfer()
+        self.assertEqual(result["mode"], "transfer")
+        # target record cancel, then the source record's outside part is prepared
+        # and only then cancelled.
+        self.assertEqual(order[:3], ["cancel", "prefetch", "cancel"])
+        self.assertTrue(self.school.prepared[0])
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "10:00"), epoch(DAY, "11:00"))])
+
+
+class AlreadyHeldTests(unittest.TestCase):
+    """An "already held" reply is a claim, not proof (2026-11-27)."""
+
+    def setUp(self):
+        sleep = mock.patch.object(transfer.time, "sleep", return_value=None)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        self.client = FakeClient("u1", FakeSchool())
+
+    def test_a_held_reply_with_a_matching_record_counts_as_booked(self):
+        answer = {"success": False, "reason": "already_held",
+                  "message": "当前时间段您已有预约"}
+        with mock.patch.object(transfer, "submit_chunk", return_value=answer):
+            result = transfer._book_chunk(self.client, ["11:00", "15:00"], "11031",
+                                          "144", {}, verify=lambda _chunk: True)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["outcome"], "confirmed")
+        self.assertIn("核对记录", result["message"])
+
+    def test_a_held_reply_without_a_record_is_resubmitted(self):
+        answers = [{"success": False, "reason": "already_held",
+                    "message": "当前时间段您已有预约"},
+                   {"success": True, "reason": None, "message": ""}]
+        with mock.patch.object(transfer, "submit_chunk",
+                               side_effect=answers) as submit:
+            result = transfer._book_chunk(self.client, ["11:00", "15:00"], "11031",
+                                          "144", {}, verify=lambda _chunk: False)
+        self.assertTrue(result["success"])
+        self.assertEqual(submit.call_count, 2)
+
+    def test_an_unreadable_check_keeps_the_held_reply(self):
+        answer = {"success": False, "reason": "already_held",
+                  "message": "当前时间段您已有预约"}
+        with mock.patch.object(transfer, "submit_chunk", return_value=answer):
+            result = transfer._book_chunk(self.client, ["11:00", "15:00"], "11031",
+                                          "144", {}, verify=lambda _chunk: None)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["reason"], "already_held")
+
+
+class RestoreFailureTests(TransferTestBase):
+    def test_an_unrestorable_chunk_is_reported_explicitly(self):
+        self.school.add("u1", "11031", "144", "15:00", "22:00")
+        self.school.add("u2", "11031", "142", "11:00", "18:00")
+        # The gap part, the outside re-booking and the restore all fail.
+        self.school.fail_submit = {("u1", "142", "11:00"), ("u2", "142", "15:00"),
+                                   ("u2", "142", "11:00")}
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "partial")
+        self.assertTrue(result.get("restore_failed"))
+        self.assertTrue(any(event.get("transfer") == "restore_failed"
+                            for event in self.parsed_events()))
+
+
+class FillGapsTests(TransferTestBase):
+    def test_partial_gap_fill_moves_only_the_overlapping_part(self):
+        target = self.school.add("u1", "11031", "144", "15:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "18:00")
+        result = self.run_transfer()
+        self.assertEqual(result["mode"], "fill_gaps")
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.cancelled[0], ("u2", str(source["id"])))
+        # Outside part is rebooked to account 2 for the gap between the cancel
+        # and the target submit, but the run ends with account 2 empty.
+        self.assertEqual(self.school.submitted[:2], [
+            ("u2", "142", "15:00", "18:00"),
+            ("u1", "142", "11:00", "15:00")])
+        held1 = sorted(record_span(record) for record in self.school.records_of("u1"))
+        self.assertEqual(held1, [(epoch(DAY, "11:00"), epoch(DAY, "15:00")),
+                                 (epoch(DAY, "15:00"), epoch(DAY, "22:00"))])
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "15:00"), epoch(DAY, "18:00"))])
+
+    def test_fill_gaps_leaves_target_records_untouched(self):
+        target = self.school.add("u1", "11031", "144", "15:00", "22:00")
+        self.school.add("u2", "11031", "142", "11:00", "18:00")
+        self.run_transfer()
+        self.assertNotIn(("u1", str(target["id"])), self.school.cancelled)
+
+    def test_redundant_source_is_cancelled_when_it_cannot_fill_the_gap(self):
+        """Account 1 already holds the whole source span: it can only no-show."""
+        target = self.school.add("u1", "11031", "144", "15:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "15:00", "18:00")
+        result = self.run_transfer()
+        self.assertEqual(result["mode"], "none")
+        self.assertEqual(result["result"], "skipped")
+        self.assertEqual(self.school.cancelled, [("u2", str(source["id"]))])
+        self.assertEqual(self.school.submitted, [])
+        self.assertEqual(self.school.records_of("u2"), [])
+
+    def test_fill_gaps_failed_chunk_preserves_fallback(self):
+        self.school.add("u1", "11031", "144", "15:00", "22:00")
+        self.school.add("u2", "11031", "142", "11:00", "18:00")
+        self.school.fail_submit = {("u1", "142", "11:00")}
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "partial")
+        self.assertTrue(result["restored"])
+        held1 = sorted(record_span(record) for record in self.school.records_of("u1"))
+        self.assertEqual(held1, [(epoch(DAY, "15:00"), epoch(DAY, "22:00"))])
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "15:00"), epoch(DAY, "18:00")),
+             (epoch(DAY, "11:00"), epoch(DAY, "15:00"))])
+        self.assertEqual(result["cleanup"]["remaining"], 0)
+
+    def test_fill_gaps_check_only_prints_plan(self):
+        self.school.add("u1", "11031", "144", "15:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "18:00")
+        result = self.run_transfer(check_only=True)
+        self.assertEqual(result["result"], "skipped")
+        self.assertEqual(self.school.cancelled, [])
+        self.assertEqual(self.school.submitted, [])
+        plan = next(event for event in self.parsed_events()
+                    if event.get("transfer") == "plan")
+        self.assertEqual(plan["mode"], "fill_gaps")
+        self.assertEqual(plan["books"], [{"account": 1, "time": ["11:00", "15:00"],
+                                          "seat": "142", "room": "11031"}])
+        self.assertEqual(plan["cancels"], [{"account": 2, "id": source["id"],
+                                            "time": ["11:00", "18:00"],
+                                            "seat": "142", "room": "11031"}])
+
+
+class ConsolidatedAccountsTests(TransferTestBase):
+    def setUp(self):
+        super().setUp()
+        self.config["transferToAccount"].update(
+            {"from": 3, "fillGapsOnly": True, "consolidateOnSuccess": True})
+        self.config["reserve"][0]["time"] = ["14:00", "22:00"]
+        self.config["reserve"].append({
+            **self.config["reserve"][1], "username": "u3", "time": ["10:00", "14:00"],
+        })
+        self.afternoon = self.school.add("u1", "11031", "144", "14:00", "22:00")
+        self.other = self.school.add("u2", "11031", "145", "10:00", "18:00")
+        self.morning = self.school.add("u3", "11031", "144", "10:00", "14:00")
+        token = mock.patch.object(transfer, "seat_page_token", return_value=("token", "value"))
+        token.start()
+        self.addCleanup(token.stop)
+
+    def test_transfers_morning_before_clearance_and_preserves_afternoon(self):
+        original_cancel = self.school.cancel
+
+        def check_before_cancel(client, record_id):
+            if client.username == "u2":
+                self.assertTrue(any(record_span(record) == record_span(self.morning)
+                                    for record in self.school.records_of("u1")))
+            return original_cancel(client, record_id)
+
+        with mock.patch.object(transfer, "cancel_reservation", side_effect=check_before_cancel):
+            result = self.run_transfer()
+        self.assertEqual(result["window"], ["10:00", "22:00"])
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.submitted, [("u1", "144", "10:00", "14:00")])
+        self.assertIn(self.afternoon, self.school.records_of("u1"))
+        self.assertEqual(self.school.records_of("u2"), [])
+        self.assertEqual(self.school.records_of("u3"), [])
+
+    def test_cleanup_preserves_manual_bookings_on_source_and_auxiliary_accounts(self):
+        self.school.add("u1", "11031", "144", "10:00", "14:00")
+        self.seed_evidence()
+        manual_auxiliary = self.school.add("u2", "11031", "145", "18:00", "22:00")
+        manual_source = self.school.add("u3", "11031", "144", "14:00", "18:00")
+
+        result = self.run_transfer(seed_evidence=False)
+
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.records_of("u2"), [manual_auxiliary])
+        self.assertEqual(self.school.records_of("u3"), [manual_source])
+        self.assertCountEqual(self.school.cancelled, [
+            ("u2", str(self.other["id"])), ("u3", str(self.morning["id"])),
+        ])
+
+    def test_failed_transfer_keeps_restored_morning_and_other_account(self):
+        self.school.fail_submit.add(("u1", "144", "10:00"))
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "partial")
+        self.assertEqual(self.school.records_of("u2"), [self.other])
+        self.assertEqual([record_span(record) for record in self.school.records_of("u3")],
+                         [record_span(self.morning)])
+        self.assertEqual(self.school.records_of("u1"), [self.afternoon])
+
+    def test_cleanup_retries_when_one_auxiliary_account_cannot_cancel(self):
+        self.school.fail_cancel.add(self.other["id"])
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "partial")
+        self.assertEqual(result["other_cleanup"][2]["remaining"], 1)
+        self.school.fail_cancel.clear()
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.records_of("u2"), [])
+        self.assertEqual(self.school.submitted, [("u1", "144", "10:00", "14:00")])
+
+
+class FillGapsOnlyTests(TransferTestBase):
+    def setUp(self):
+        super().setUp()
+        self.config["transferToAccount"]["fillGapsOnly"] = True
+        self.config["reserve"][0]["time"] = ["10:00", "22:00"]
+        self.config["reserve"][1]["time"] = ["11:00", "22:00"]
+        token = mock.patch.object(transfer, "seat_page_token", return_value=("token", "value"))
+        token.start()
+        self.addCleanup(token.stop)
+
+    def test_split_target_stays_and_source_is_cleared(self):
+        self.school.add("u1", "11031", "144", "10:00", "14:00")
+        self.school.add("u1", "11031", "145", "14:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "10:00", "22:00")
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(result["combined_missing"], [])
+        # Account 1 is untouched; account 2 keeps nothing, so it cannot no-show.
+        self.assertEqual(self.school.cancelled, [("u2", str(source["id"]))])
+        self.assertEqual(len(self.school.records_of("u1")), 2)
+        self.assertEqual(self.school.records_of("u2"), [])
+
+    def test_source_full_only_fills_target_gap_before_restoring_outside(self):
+        existing = self.school.add("u1", "11031", "144", "14:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "10:00", "22:00")
+        result = self.run_transfer()
+        self.assertEqual(result["window"], ["10:00", "22:00"])
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.cancelled[0], ("u2", str(source["id"])))
+        self.assertEqual(self.school.submitted[0], ("u1", "142", "10:00", "14:00"))
+        self.assertTrue(self.school.prepared[0])
+        self.assertIn(existing, self.school.records_of("u1"))
+        self.assertEqual(len(result["restored"]), 2)
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "14:00"), epoch(DAY, "18:00")),
+             (epoch(DAY, "18:00"), epoch(DAY, "22:00"))])
+
+    def test_whole_gap_transfers_first_and_reports_common_gap(self):
+        self.school.add("u1", "11031", "144", "13:00", "14:00")
+        split = self.school.add("u2", "11031", "142", "10:00", "14:00")
+        whole = self.school.add("u2", "11031", "142", "14:00", "18:00")
+        result = self.run_transfer()
+        self.assertEqual(self.school.cancelled[:2],
+                         [("u2", str(whole["id"])), ("u2", str(split["id"]))])
+        self.assertEqual(result["target"]["missing"], [["18:00", "22:00"]])
+        self.assertEqual(result["combined_missing"], [["18:00", "22:00"]])
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "13:00"), epoch(DAY, "14:00"))])
+
+    def test_definite_rejection_restores_and_failed_read_stops_next_cancel(self):
+        first = self.school.add("u2", "11031", "142", "10:00", "14:00")
+        second = self.school.add("u2", "11031", "142", "14:00", "18:00")
+        self.school.fail_submit.add(("u1", "142", "10:00"))
+        self.school.fail_then_unavailable = True
+        result = self.run_transfer()
+        self.assertIn(("u2", str(first["id"])), self.school.cancelled)
+        self.assertIn(("u2", str(second["id"])), self.school.cancelled)
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "10:00"), epoch(DAY, "14:00"))])
+        self.assertIn(("u2", "142", "10:00", "14:00"), self.school.submitted)
+        self.assertIsNone(result["combined_missing"])
+        self.assertEqual(result["pending_verification"][0]["time"], ["10:00", "14:00"])
+
+    def test_unknown_submit_is_not_repeated_or_restored_while_unconfirmed(self):
+        first = self.school.add("u2", "11031", "142", "10:00", "14:00")
+        second = self.school.add("u2", "11031", "142", "14:00", "18:00")
+        with mock.patch.object(transfer, "submit_chunk",
+                               return_value={"success": False, "outcome": "unknown"}) as submit:
+            result = self.run_transfer()
+        self.assertEqual(self.school.cancelled,
+                         [("u2", str(first["id"])), ("u2", str(second["id"]))])
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(result["pending_verification"],
+                         [{"account": 1, "time": ["10:00", "14:00"], "operation": "book"}])
+
+    def test_prepare_failure_leaves_source_intact(self):
+        source = self.school.add("u2", "11031", "142", "10:00", "14:00")
+        with mock.patch.object(transfer, "seat_page_token", return_value=(None, None)):
+            result = self.run_transfer()
+        self.assertIn(source, self.school.records_of("u2"))
+        self.assertEqual(self.school.cancelled, [])
+        self.assertEqual(self.school.submitted, [])
+        self.assertEqual(result["combined_missing"], [["14:00", "18:00"], ["18:00", "22:00"]])
+
+
+class CleanupTests(TransferTestBase):
+    """The buffer account must not keep a reservation nobody will check in."""
+
+    def test_the_run_clears_account2_and_says_so(self):
+        self.config["transferToAccount"]["fillGapsOnly"] = True
+        self.write_config()
+        self.school.add("u1", "11031", "144", "11:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "15:00")
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "complete")
+        self.assertEqual(self.school.records_of("u2"), [])
+        self.assertEqual(result["cleanup"]["remaining"], 0)
+        self.assertEqual(result["cleanup"]["cancelled"][0]["id"], source["id"])
+        self.assertIn("账号2的剩余定时预约已全部取消", result["message"])
+
+    def test_check_only_lists_the_source_records_that_will_be_cleared(self):
+        source = self.school.add("u2", "11031", "142", "11:00", "22:00")
+        self.run_transfer(check_only=True)
+        plan = next(event for event in self.parsed_events()
+                    if event.get("transfer") == "plan")
+        self.assertEqual(plan["clear_source"], [
+            {"account": 2, "id": source["id"], "time": ["11:00", "22:00"],
+             "seat": "142", "room": "11031"}])
+        self.assertEqual(self.school.cancelled, [])
+
+    def test_an_aborted_run_keeps_the_source(self):
+        """Nothing was cancelled or booked, so the only coverage must survive."""
+        self.config["transferToAccount"]["fillGapsOnly"] = True
+        self.config["reserve"][0]["time"] = ["10:00", "22:00"]
+        self.config["reserve"][1]["time"] = ["11:00", "22:00"]
+        self.write_config()
+        self.school.add("u1", "11031", "144", "15:00", "22:00")
+        source = self.school.add("u2", "11031", "142", "11:00", "15:00")
+        with mock.patch.object(transfer, "seat_page_token", return_value=(None, None)):
+            result = self.run_transfer()
+        self.assertNotIn("cleanup", result)
+        self.assertIn(source, self.school.records_of("u2"))
+
+    def test_a_cancel_that_keeps_failing_is_reported(self):
+        self.school.add("u1", "11031", "144", "11:00", "22:00")
+        blocked = self.school.add("u2", "11031", "142", "11:00", "22:00")
+        self.school.fail_cancel = {blocked["id"]}
+        result = self.run_transfer()
+        self.assertEqual(result["result"], "partial")
+        self.assertEqual(result["cleanup"]["remaining"], 1)
+        self.assertIn("未能取消", result["message"])
+        self.assertEqual(self.school.records_of("u2"), [blocked])
+
+
 class FailureTests(TransferTestBase):
-    def test_cross_window_source_record_keeps_its_outside_part(self):
+    def test_cross_window_source_record_is_cleared_after_the_move(self):
         self.school.add("u1", "11031", "144", "11:00", "22:00")
         self.school.add("u2", "11031", "142", "10:00", "22:00")
         result = self.run_transfer()
         self.assertEqual(result["mode"], "cancel_source")
         self.assertEqual(result["result"], "complete")
-        held = [record_span(record) for record in self.school.records_of("u2")]
-        self.assertEqual(held, [(epoch(DAY, "10:00"), epoch(DAY, "11:00"))])
+        # The part outside the window is not re-booked to account 2 any more:
+        # a record left on the buffer account only becomes a no-show.
+        self.assertEqual(self.school.records_of("u2"), [])
+        self.assertEqual(result["cleanup"]["remaining"], 0)
 
-    def test_unavailable_query_still_restores_definite_failures(self):
-        """Requirement: a failed re-book is given back even if the read fails."""
+    def test_cleanup_keeps_the_restore_when_the_target_read_failed(self):
+        """Keep the fallback when the target read cannot confirm coverage."""
         self.school.add("u2", "11031", "142", "11:00", "22:00")
         self.school.fail_submit = {("u1", "142", "15:00")}
         self.school.fail_then_unavailable = True
         result = self.run_transfer()
         self.assertEqual(result["result"], "partial")
         self.assertTrue(result["restored"])
-        restored = [record_span(record) for record in self.school.records_of("u2")]
-        self.assertIn((epoch(DAY, "15:00"), epoch(DAY, "19:00")), restored)
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "15:00"), epoch(DAY, "19:00"))])
+        self.assertEqual(result["cleanup"]["remaining"], 0)
 
     def test_state_write_failure_does_not_turn_success_into_error(self):
         self.school.add("u2", "11031", "142", "11:00", "22:00")
@@ -417,18 +873,20 @@ class FailureTests(TransferTestBase):
         self.assertTrue(any(event.get("transfer") == "warning"
                             for event in self.parsed_events()))
 
-    def test_failed_rebook_is_restored_to_account2_immediately(self):
+    def test_failed_rebook_is_restored_and_kept(self):
         self.school.add("u2", "11031", "142", "11:00", "22:00")
         self.school.fail_submit = {("u1", "142", "15:00")}
         result = self.run_transfer()
         self.assertEqual(result["result"], "partial")
         self.assertTrue(result["restored"])
         self.assertTrue(all(item["success"] for item in result["restored"]))
-        restored = [record_span(record) for record in self.school.records_of("u2")]
-        self.assertEqual(restored, [(epoch(DAY, "15:00"), epoch(DAY, "19:00"))])
         held = [record_span(record) for record in self.school.records_of("u1")]
         self.assertEqual(held, [(epoch(DAY, "11:00"), epoch(DAY, "15:00")),
                                 (epoch(DAY, "19:00"), epoch(DAY, "22:00"))])
+        self.assertCountEqual(
+            [record_span(record) for record in self.school.records_of("u2")],
+            [(epoch(DAY, "15:00"), epoch(DAY, "19:00"))])
+        self.assertEqual(result["cleanup"]["remaining"], 0)
 
     def test_account2_record_that_cannot_be_cancelled_stays(self):
         blocked = self.school.add("u2", "11031", "142", "11:00", "15:00")

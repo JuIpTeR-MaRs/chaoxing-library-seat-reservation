@@ -7,6 +7,11 @@ import pod_reservation as pod
 
 
 class PodTests(unittest.TestCase):
+    def setUp(self):
+        sync = mock.patch.object(pod, "clock_offset", return_value=0)
+        sync.start()
+        self.addCleanup(sync.stop)
+
     def test_runner_respects_custom_time_and_weekday(self):
         settings = dict(self.settings(), enabled=True, scheduleAt="22:30", daysofweek=["Monday"])
         config = {"reserve": [dict(username="user", password="pass", pod=settings)]}

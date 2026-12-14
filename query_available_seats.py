@@ -5,12 +5,48 @@ import datetime as dt
 import json
 import re
 import sys
+from urllib.parse import parse_qs, unquote, urlparse
 
 from utils import reserve
 
 
 BASE = "https://office.chaoxing.com"
 LOCAL_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def school_refusal(response):
+    """The school's own explanation when it refuses to render the seat page.
+
+    Before a room opens for a date the school answers with a redirect to
+    ``/front/apps/reserve/error/code/500?msg=...`` instead of the seat page, so
+    the HTML has no ``fidEnc``.  Reporting "Could not find fidEnc" hides that
+    reason from the user.
+    """
+    try:
+        query = parse_qs(urlparse(response.url).query)
+        message = (query.get("msg") or [""])[0].strip()
+        if not message:
+            match = re.search(r"msg=([^&\"'<]+)", response.text)
+            if match:
+                message = unquote(match.group(1)).strip()
+        return message
+    except Exception:
+        return ""
+
+
+def room_open_hint(room):
+    """How the school opens this room, from the room-list metadata."""
+    if not isinstance(room, dict):
+        return ""
+    time_text = str(room.get("reserveBeforeTime") or "").strip()
+    days = room.get("reserveBeforeDay")
+    if not time_text:
+        return ""
+    if days == 1:
+        return f"；该区域每天 {time_text} 开放次日预约"
+    if isinstance(days, int) and days > 1:
+        return f"；该区域可提前 {days} 天预约，每天 {time_text} 开放"
+    return f"；该区域 {time_text} 开放预约"
 
 
 def get_json(client, path, params):
@@ -47,7 +83,7 @@ def list_rooms(client, dept_id_enc):
     raise RuntimeError("阅览区列表分页超过 100 页，请检查接口返回。")
 
 
-def available_seats(client, day, roomid, start, end):
+def available_seats(client, day, roomid, start, end, room=None):
     page = client.requests.get(
         BASE + "/front/apps/seat/select",
         params={"id": roomid, "day": day, "backLevel": 2},
@@ -55,7 +91,12 @@ def available_seats(client, day, roomid, start, end):
     page.raise_for_status()
     match = re.search(r"fidEnc\s*=\s*'([^']+)'", page.text)
     if not match:
-        raise RuntimeError("Could not find fidEnc on the seat selection page")
+        reason = school_refusal(page)
+        if reason:
+            raise RuntimeError(f"学校未开放这个区域/日期：{reason}"
+                               f"（区域 {roomid} · {day}）{room_open_hint(room)}")
+        raise RuntimeError("选座页没有返回 fidEnc：登录可能已失效，或学校页面已改版。"
+                           f"（区域 {roomid} · {day}）")
     fid_enc = match.group(1)
 
     room = get_json(

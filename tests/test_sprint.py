@@ -182,5 +182,51 @@ class SubmitPreparedTests(unittest.TestCase):
         self.assertEqual(client.calls["submit"][0], {"token": "t", "captcha": "c"})
 
 
+class ClockOffsetTests(unittest.TestCase):
+    def tearDown(self):
+        reserve_segments._CLOCK_OFFSET = 0.0
+
+    def test_measure_clock_offset_from_date_header(self):
+        server_epoch = dt.datetime(2026, 11, 21, 3, 2, 4,
+                                   tzinfo=dt.timezone.utc).timestamp()
+        with patch.object(reserve_segments.time, "perf_counter",
+                          side_effect=[0.0, 0.2]), \
+                patch.object(reserve_segments.time, "time", return_value=200.0), \
+                patch.object(reserve_segments.requests, "get") as get:
+            get.return_value.headers.get.return_value = "Sat, 21 Nov 2026 03:02:04 GMT"
+            offset = reserve_segments.measure_clock_offset()
+        self.assertAlmostEqual(offset, 200.0 - (server_epoch + 0.1), places=6)
+
+    def test_measure_clock_offset_failure_is_none(self):
+        with patch.object(reserve_segments.requests, "get",
+                          side_effect=Exception("offline")):
+            self.assertIsNone(reserve_segments.measure_clock_offset())
+
+    def test_sprint_opening_applies_cached_offset(self):
+        with patch.object(reserve_segments, "current_clock_offset",
+                          return_value=1.5):
+            opening = reserve_segments.sprint_opening({"scheduleAt": "22:00"})
+        self.assertEqual((opening.hour, opening.minute, opening.second,
+                          opening.microsecond), (22, 0, 1, 500000))
+
+    def test_clock_offset_measures_caches_and_logs(self):
+        with patch.object(reserve_segments, "measure_clock_offset",
+                          return_value=1.5), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            result = reserve_segments.clock_offset()
+        self.assertEqual(result, 1.5)
+        self.assertEqual(reserve_segments._CLOCK_OFFSET, 1.5)
+        self.assertIn('"clock_offset": 1.5', out.getvalue())
+
+    def test_clock_offset_failure_keeps_zero(self):
+        with patch.object(reserve_segments, "measure_clock_offset",
+                          return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            result = reserve_segments.clock_offset()
+        self.assertEqual(result, 0.0)
+        self.assertEqual(reserve_segments._CLOCK_OFFSET, 0.0)
+        self.assertIn("unavailable", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

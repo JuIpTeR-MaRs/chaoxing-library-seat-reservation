@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>SeatDesk · 产品设计参考</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f4f2e9; --surface: #fffefa; --ink: #192c24; --muted: #506257;
+    --line: #dce2d8; --green: #184c3a; --leaf: #e7efe4;
+    --ochre: #a93f22; --light-ochre: #f8e8d5; --danger: #8b372b; --light-danger: #f6e5df;
+    --sans: "Microsoft YaHei UI", "Noto Sans CJK SC", "PingFang SC", sans-serif;
+    --serif: "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-padding-top: 24px; }
+  body { margin: 0; color: var(--ink); background: var(--paper); font: 16px/1.5 var(--sans); }
+  h1, h2, h3, p, dl, dd { margin: 0; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  a { color: inherit; text-decoration: none; }
+  a:focus-visible { outline: 2px solid var(--ochre); outline-offset: 4px; }
+  .symbol-bank { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .icon { width: 20px; height: 20px; flex: none; vertical-align: middle; }
+  .small-icon { width: 16px; height: 16px; }
+  .number { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .quiet { color: var(--muted); font-size: 14px; }
+  .wrap { width: min(1280px, calc(100% - 80px)); margin-inline: auto; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 24px 0; border-bottom: 1px solid #cbd2c5; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 750; white-space: nowrap; letter-spacing: -.04em; }
+  .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 8px; color: white; background: var(--green); }
+  .index-nav { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px; }
+  .index-nav a:hover { text-decoration: underline; text-underline-offset: 5px; }
+  .intro { padding: 42px 0 34px; }
+  .context-label { display: flex; align-items: center; gap: 8px; color: var(--ochre); font-size: 14px; font-weight: 700; }
+  .intro h1 { margin: 6px 0 10px; font: 850 clamp(35px, 5.7vw, 76px)/1.17 var(--serif); letter-spacing: -.07em; }
+  .intro p { color: var(--muted); }
+  section + section { margin-top: 56px; }
+  .section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; margin-bottom: 14px; }
+  .section-head h2 { font-size: 22px; font-weight: 760; letter-spacing: -.035em; }
+  .frame { min-width: 0; border: 1px solid #bac8bb; border-radius: 16px; overflow: hidden; background: var(--surface); box-shadow: 0 16px 32px #2e473a14; }
+  .window-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: #f3f6ed; }
+  .window-name, .inline, .label, .button, .account { display: inline-flex; align-items: center; gap: 8px; }
+  .window-name { font-size: 14px; font-weight: 700; }
+  .window-glyphs { display: flex; gap: 17px; color: var(--muted); }
+  .shell { display: grid; grid-template-columns: 172px minmax(0, 1fr) 272px; }
+  .rail { display: flex; flex-direction: column; justify-content: space-between; gap: 20px; min-width: 0; padding: 22px 14px; border-right: 1px solid var(--line); background: #eff3e9; }
+  .rail-top, .rail-bottom { display: grid; gap: 4px; }
+  .rail-item { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 10px; border-radius: 7px; font-weight: 650; }
+  .rail-item.current { color: #fff; background: var(--green); }
+  .connection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; }
+  .connection .icon { color: var(--green); }
+  .booking { min-width: 0; padding: clamp(16px, 2.2vw, 30px); }
+  .booking-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 20px; }
+  .booking-head h3 { font-size: 32px; line-height: 1.15; letter-spacing: -.05em; }
+  .account { border: 1px solid var(--line); border-radius: 99px; padding: 5px 9px; color: var(--green); font-size: 14px; white-space: nowrap; }
+  .criteria { display: grid; grid-template-columns: 1.15fr 1fr 1fr; gap: 8px; }
+  .field { min-width: 0; display: grid; align-content: start; gap: 4px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+  .field dt { display: flex; align-items: center; gap: 5px; font-size: 14px; color: var(--muted); }
+  .field dd { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+  .section-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 22px 0 12px; }
+  .section-line h4 { margin: 0; font-size: 18px; }
+  .count { display: inline-flex; align-items: center; gap: 6px; color: var(--green); font-weight: 700; font-size: 14px; }
+  .count strong { font-size: 18px; line-height: 1; }
+  .seat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .seat {
+    display: grid; justify-items: center; align-content: center; gap: 5px; min-height: 65px;
+    padding: 6px 2px; border: 2px solid #317052; border-radius: 7px;
+    color: #174632; background: #fffefa; text-align: center;
+  }
+  .seat.taken { color: #681e16; background: #f5e2d9; border-color: #9a4a3b; border-style: dashed; }
+  .seat.selected { color: #fff; background: #133d2d; border-color: #133d2d; }
+  .seat-number { font-size: 20px; font-weight: 750; line-height: 1; }
+  .seat-state { display: inline-flex; align-items: center; justify-content: center; gap: 4px; font-size: 14px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+  .seat-state .icon { width: 14px; height: 14px; }
+  .receipt { display: grid; align-content: start; gap: 14px; padding: 22px; min-width: 0; border-left: 1px solid var(--line); background: #f8f9f2; }
+  .label { font-size: 15px; font-weight: 700; }
+  .receipt-seat { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; line-height: 1; color: var(--green); }
+  .receipt-seat strong { font-size: 54px; letter-spacing: -.07em; }
+  .receipt dl, .card dl { display: grid; gap: 7px; margin: 0; padding: 12px 0; border-top: 1px solid var(--line); }
+  .receipt dl > div, .card dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px; font-size: 14px; }
+  .receipt dt, .card dt { color: var(--muted); }
+  .receipt dd, .card dd { font-weight: 650; }
+  .button { justify-content: center; min-height: 43px; padding: 8px 10px; border-radius: 7px; color: white; background: var(--green); font-size: 15px; font-weight: 700; text-align: center; }
+  .detail-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: clamp(20px, 4vw, 48px); align-items: start; }
+  .side { width: min(100%, 320px); margin-inline: auto; }
+  .side .window-bar { padding: 10px 12px; }
+  .side .booking { padding: 14px 12px; }
+  .side .booking-head { margin-bottom: 12px; }
+  .side .booking-head h3 { font-size: 25px; }
+  .side .criteria { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .side .criteria > div:first-child { grid-column: 1 / -1; }
+  .side .field { padding: 7px 8px; }
+  .side .section-line { margin-top: 14px; }
+  .side .seat-grid { gap: 5px; }
+  .side .seat { min-height: 59px; }
+  .side .seat-number { font-size: 17px; }
+  .side-summary { display: grid; gap: 9px; padding: 11px; margin-top: 12px; background: #eff4e8; border: 1px solid var(--line); border-radius: 8px; }
+  .side-summary .label { justify-content: space-between; flex-wrap: wrap; }
+  .side-nav { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border-top: 1px solid var(--line); background: #f8f9f2; }
+  .side-nav .rail-item { flex-direction: column; justify-content: center; gap: 3px; padding: 8px 1px; border-radius: 0; font-size: 14px; text-align: center; }
+  .side-nav .rail-item.current { color: var(--green); background: var(--leaf); box-shadow: inset 0 2px var(--green); }
+  .reference-stack { min-width: 0; display: grid; gap: 24px; }
+  .record { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 14px; }
+  .record + .record { border-top: 1px solid var(--line); }
+  .record h3 { margin-bottom: 2px; font-size: 16px; }
+  .status { display: inline-flex; white-space: nowrap; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 5px; color: var(--green); background: var(--leaf); font-size: 14px; font-weight: 700; }
+  .status.live { color: #174257; background: #e5eff1; }
+  .status.pending { color: #744018; background: var(--light-ochre); }
+  .run-log { border-top: 1px solid var(--line); }
+  .run-log summary { padding: 10px 14px; background: #f3f6ed; cursor: pointer; font-weight: 700; }
+  .run-log summary:focus-visible { outline: 2px solid var(--ochre); outline-offset: -3px; }
+  .log-link { display: inline-block; margin-top: 3px; text-decoration: underline; text-underline-offset: 3px; }
+  .footer { margin-top: 52px; padding: 18px 0 24px; border-top: 1px solid #cbd2c5; }
+  @media (max-width: 1060px) {
+    .shell { grid-template-columns: 136px minmax(0, 1fr) 220px; }
+    .receipt { padding: 16px; }
+  }
+  @media (max-width: 880px) {
+    .wrap { width: calc(100% - 40px); }
+    .shell { grid-template-columns: minmax(0, 1fr) 226px; }
+    .rail { grid-column: 1 / -1; flex-direction: row; align-items: center; flex-wrap: wrap; border: 0; border-bottom: 1px solid var(--line); padding: 7px 12px; gap: 4px; }
+    .rail-top, .rail-bottom { display: flex; flex-wrap: wrap; }
+    .rail-item { padding-inline: 8px; }
+    .rail .connection { display: none; }
+    .criteria { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .criteria > div:first-child { grid-column: 1 / -1; }
+  }
+  @media (max-width: 680px) {
+    .wrap { width: calc(100% - 28px); }
+    .topbar { align-items: flex-start; flex-direction: column; padding-block: 15px; }
+    .intro { padding-block: 27px 25px; }
+    .shell, .detail-grid { grid-template-columns: minmax(0, 1fr); }
+    .receipt { border: 0; border-top: 1px solid var(--line); }
+    .shell .rail-item { min-height: 36px; font-size: 14px; }
+    section + section { margin-top: 36px; }
+  }
+  @media (max-width: 375px) {
+    .seat-grid { gap: 5px; }
+    .seat { gap: 4px; }
+    .seat-number { font-size: 17px; }
+    .window-glyphs { gap: 8px; }
+  }
+</style>
+</head>
+<body>
+<!-- Lucide source symbols. License notices are included at the end of this file. -->
+<svg class="symbol-bank" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="ico-armchair" viewBox="0 0 24 24"><path d="M19 9V6a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v3" /> <path d="M3 16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5a2 2 0 0 0-4 0v1.5a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5V11a2 2 0 0 0-4 0z" /> <path d="M5 18v2" /> <path d="M19 18v2" /></symbol>
+  <symbol id="ico-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /></symbol>
+  <symbol id="ico-book-open" viewBox="0 0 24 24"><path d="M12 7v14" /> <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" /></symbol>
+  <symbol id="ico-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></symbol>
+  <symbol id="ico-calendar-clock" viewBox="0 0 24 24"><path d="M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5" /> <path d="M16 2v4" /> <path d="M8 2v4" /> <path d="M3 10h5" /> <path d="M17.5 17.5 16 16.3V14" /> <circle cx="16" cy="16" r="6" /></symbol>
+  <symbol id="ico-calendar-days" viewBox="0 0 24 24"><path d="M8 2v4" /> <path d="M16 2v4" /> <rect width="18" height="18" x="3" y="4" rx="2" /> <path d="M3 10h18" /> <path d="M8 14h.01" /> <path d="M12 14h.01" /> <path d="M16 14h.01" /> <path d="M8 18h.01" /> <path d="M12 18h.01" /> <path d="M16 18h.01" /></symbol>
+  <symbol id="ico-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+  <symbol id="ico-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+  <symbol id="ico-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <line x1="12" x2="12" y1="8" y2="12" /> <line x1="12" x2="12.01" y1="16" y2="16" /></symbol>
+  <symbol id="ico-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <path d="m9 12 2 2 4-4" /></symbol>
+  <symbol id="ico-circle-user-round" viewBox="0 0 24 24"><path d="M18 20a6 6 0 0 0-12 0" /> <circle cx="12" cy="10" r="4" /> <circle cx="12" cy="12" r="10" /></symbol>
+  <symbol id="ico-clipboard-check" viewBox="0 0 24 24"><rect width="8" height="4" x="8" y="2" rx="1" ry="1" /> <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /> <path d="m9 14 2 2 4-4" /></symbol>
+  <symbol id="ico-clock-3" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /> <polyline points="12 6 12 12 16.5 12" /></symbol>
+  <symbol id="ico-door-open" viewBox="0 0 24 24"><path d="M13 4h3a2 2 0 0 1 2 2v14" /> <path d="M2 20h3" /> <path d="M13 20h9" /> <path d="M10 12v.01" /> <path d="M13 4.562v16.157a1 1 0 0 1-1.242.97L5 20V5.562a2 2 0 0 1 1.515-1.94l4-1A2 2 0 0 1 13 4.561Z" /></symbol>
+  <symbol id="ico-layout-template" viewBox="0 0 24 24"><rect width="18" height="7" x="3" y="3" rx="1" /> <rect width="9" height="7" x="3" y="14" rx="1" /> <rect width="5" height="7" x="16" y="14" rx="1" /></symbol>
+  <symbol id="ico-lock-keyhole" viewBox="0 0 24 24"><circle cx="12" cy="16" r="1" /> <rect x="3" y="10" width="18" height="12" rx="2" /> <path d="M7 10V7a5 5 0 0 1 10 0v3" /></symbol>
+  <symbol id="ico-map-pin" viewBox="0 0 24 24"><path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0" /> <circle cx="12" cy="10" r="3" /></symbol>
+  <symbol id="ico-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+  <symbol id="ico-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M15 3v18" /></symbol>
+  <symbol id="ico-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /> <path d="m21 21-4.3-4.3" /></symbol>
+  <symbol id="ico-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /> <circle cx="12" cy="12" r="3" /></symbol>
+  <symbol id="ico-square" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /></symbol>
+  <symbol id="ico-unplug" viewBox="0 0 24 24"><path d="m19 5 3-3" /> <path d="m2 22 3-3" /> <path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" /> <path d="M7.5 13.5 10 11" /> <path d="M10.5 16.5 13 14" /> <path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" /></symbol>
+  <symbol id="ico-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
+</svg>
+<div class="wrap">
+  <header class="topbar">
+    <span class="brand"><span class="brand-mark"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg></span> SeatDesk</span>
+    <nav class="index-nav" aria-label="参考稿目录">
+      <a href="#desktop">桌面 EXE</a>
+      <a href="#sidebar">插件侧栏</a>
+      <a href="#reservations">预约</a>
+      <a href="#schedule">定时预约</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="intro">
+      <div class="context-label"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-layout-template"/></svg> 产品设计参考</div>
+      <h1>图书馆座位预约</h1>
+      <p>静态设计稿 · 示例数据</p>
+    </div>
+
+    <section id="desktop" aria-labelledby="desktop-title">
+      <div class="section-head">
+        <h2 id="desktop-title">桌面 EXE</h2>
+        <span class="quiet">主界面 · 查座与预约确认</span>
+      </div>
+      <div class="frame">
+        <div class="window-bar">
+          <span class="window-name"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-book-open"/></svg> SeatDesk.exe</span>
+          <span class="window-glyphs" aria-hidden="true"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-minus"/></svg><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-square"/></svg><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-x"/></svg></span>
+        </div>
+        <div class="shell">
+          <div class="rail" aria-label="桌面导航示意">
+            <ul class="rail-top">
+              <li class="rail-item current" aria-current="page"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-search"/></svg> 查座</li>
+              <li><a class="rail-item" href="#reservations"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-bookmark"/></svg> 预约</a></li>
+              <li><a class="rail-item" href="#schedule"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-calendar-clock"/></svg> 定时预约</a></li>
+              <li class="rail-item"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-door-open"/></svg> 静音舱</li>
+            </ul>
+            <ul class="rail-bottom">
+              <li class="rail-item"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-settings"/></svg> 设置</li>
+              <li class="connection quiet"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-circle-check"/></svg> 本机已连接</li>
+            </ul>
+          </div>
+
+          <div class="booking">
+            <div class="booking-head">
+              <h3>查座</h3>
+              <span class="account"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-circle-user-round"/></svg> 账号 A <svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-chevron-down"/></svg></span>
+            </div>
+            <dl class="criteria">
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-map-pin"/></svg> 阅览区</dt><dd>三楼东区</dd></div>
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-calendar-days"/></svg> 日期</dt><dd>12 月 14 日 周一</dd></div>
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clock-3"/></svg> 时间</dt><dd class="number">18:00–20:00</dd></div>
+            </dl>
+            <div class="section-line">
+              <h4>可选座位</h4>
+              <span class="count"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> <strong class="number">8</strong> 个空位</span>
+            </div>
+            <ul class="seat-grid" aria-label="座位示意">
+              <li class="seat available" aria-label="021 号座，可约"><span class="seat-number number">021</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="022 号座，占用"><span class="seat-number number">022</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat selected" aria-label="023 号座，已选"><span class="seat-number number">023</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-check"/></svg> 已选</span></li>
+              <li class="seat available" aria-label="024 号座，可约"><span class="seat-number number">024</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="025 号座，可约"><span class="seat-number number">025</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="026 号座，可约"><span class="seat-number number">026</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="027 号座，占用"><span class="seat-number number">027</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat available" aria-label="028 号座，可约"><span class="seat-number number">028</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="029 号座，可约"><span class="seat-number number">029</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="030 号座，占用"><span class="seat-number number">030</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat available" aria-label="031 号座，可约"><span class="seat-number number">031</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="032 号座，占用"><span class="seat-number number">032</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+            </ul>
+          </div>
+
+          <aside class="receipt" aria-label="预约确认示意">
+            <p class="label"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clipboard-check"/></svg> 预约确认</p>
+            <p class="receipt-seat"><strong class="number">023</strong> 号座</p>
+            <dl>
+              <div><dt>阅览区</dt><dd>三楼东区</dd></div>
+              <div><dt>账号</dt><dd>账号 A</dd></div>
+              <div><dt>日期</dt><dd>12 月 14 日 周一</dd></div>
+              <div><dt>时段</dt><dd class="number">18:00–20:00</dd></div>
+            </dl>
+            <span class="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-check"/></svg> 确认预约</span>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="detail-grid" aria-label="窄侧栏、预约与定时预约参考">
+      <div id="sidebar">
+        <div class="section-head">
+          <h2>插件侧栏</h2>
+          <span class="quiet">320 px · 可选入口</span>
+        </div>
+        <div class="frame side">
+          <div class="window-bar">
+            <span class="window-name"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-panel-right"/></svg> SeatDesk</span>
+            <span class="quiet inline"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-circle-check"/></svg> 已连接</span>
+          </div>
+          <div class="booking">
+            <div class="booking-head">
+              <h3>查座</h3>
+              <span class="account"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-circle-user-round"/></svg> 账号 A</span>
+            </div>
+            <dl class="criteria">
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-map-pin"/></svg> 阅览区</dt><dd>三楼东区</dd></div>
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-calendar-days"/></svg> 日期</dt><dd>12 月 14 日</dd></div>
+              <div class="field"><dt><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clock-3"/></svg> 时间</dt><dd class="number">18:00–20:00</dd></div>
+            </dl>
+            <div class="section-line">
+              <h4>可选座位</h4>
+              <span class="count"><strong class="number">8</strong> 个空位</span>
+            </div>
+            <ul class="seat-grid" aria-label="座位示意">
+              <li class="seat available" aria-label="021 号座，可约"><span class="seat-number number">021</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="022 号座，占用"><span class="seat-number number">022</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat selected" aria-label="023 号座，已选"><span class="seat-number number">023</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-check"/></svg> 已选</span></li>
+              <li class="seat available" aria-label="024 号座，可约"><span class="seat-number number">024</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="025 号座，可约"><span class="seat-number number">025</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="026 号座，可约"><span class="seat-number number">026</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="027 号座，占用"><span class="seat-number number">027</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat available" aria-label="028 号座，可约"><span class="seat-number number">028</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat available" aria-label="029 号座，可约"><span class="seat-number number">029</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="030 号座，占用"><span class="seat-number number">030</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+              <li class="seat available" aria-label="031 号座，可约"><span class="seat-number number">031</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-armchair"/></svg> 可约</span></li>
+              <li class="seat taken" aria-label="032 号座，占用"><span class="seat-number number">032</span><span class="seat-state"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-lock-keyhole"/></svg> 占用</span></li>
+            </ul>
+            <div class="side-summary">
+              <p class="label"><span><span class="number">023</span> 号座</span><span class="number">18:00–20:00</span></p>
+              <span class="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-arrow-right"/></svg> 查看预约详情</span>
+            </div>
+          </div>
+          <ul class="side-nav" aria-label="侧栏导航示意">
+            <li class="rail-item current" aria-current="page"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-search"/></svg> 查座</li>
+            <li><a class="rail-item" href="#reservations"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-bookmark"/></svg> 预约</a></li>
+            <li><a class="rail-item" href="#schedule"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-calendar-clock"/></svg> 定时预约</a></li>
+            <li class="rail-item"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-door-open"/></svg> 舱位</li>
+            <li class="rail-item"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-settings"/></svg> 设置</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="reference-stack">
+        <div id="reservations" role="region" aria-labelledby="reservations-title">
+          <div class="section-head">
+            <h2 id="reservations-title">预约</h2>
+            <span class="quiet">学校已确认的预约</span>
+          </div>
+          <div class="frame record-list">
+            <article class="record">
+              <div>
+                <h3>三楼东区 <span class="number">023</span> 号座</h3>
+                <p class="quiet">12 月 14 日 · <span class="number">18:00–20:00</span></p>
+                <p class="quiet">账号 A · 手动预约</p>
+              </div>
+              <span class="status"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clock-3"/></svg> 待履约</span>
+            </article>
+            <article class="record">
+              <div>
+                <h3>三楼东区 <span class="number">041</span> 号座</h3>
+                <p class="quiet">12 月 14 日 · <span class="number">10:00–12:00</span></p>
+                <p class="quiet">账号 B · 定时预约</p>
+              </div>
+              <span class="status"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clock-3"/></svg> 待履约</span>
+            </article>
+            <article class="record">
+              <div>
+                <h3>二楼西区 <span class="number">056</span> 号座</h3>
+                <p class="quiet">12 月 13 日 · <span class="number">20:00–21:00</span></p>
+                <p class="quiet">账号 A · 定时预约</p>
+              </div>
+              <span class="status live"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-book-open"/></svg> 正在学习中</span>
+            </article>
+          </div>
+        </div>
+
+        <div id="schedule" role="region" aria-labelledby="schedule-title">
+          <div class="section-head">
+            <h2 id="schedule-title">定时预约</h2>
+            <span class="quiet">计划与执行日志</span>
+          </div>
+          <div class="frame schedule-view">
+            <div class="record">
+              <div>
+                <h3>下一次运行</h3>
+                <p class="quiet">12 月 13 日 · <span class="number">22:00</span> · 中国标准时间</p>
+                <p class="quiet">账号 A</p>
+              </div>
+              <span class="status"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-calendar-clock"/></svg> 已启用</span>
+            </div>
+            <details class="run-log" open>
+              <summary>执行日志</summary>
+              <article class="record">
+                <div>
+                  <h3>账号 B · 12 月 13 日 <span class="number">20:00</span></h3>
+                  <p class="quiet">目标 · 12 月 14 日 <span class="number">10:00–14:00</span></p>
+                  <p class="quiet"><span class="number">10:00–12:00</span> 已确认 · <span class="number">12:00–14:00</span> 未约到</p>
+                  <a class="log-link quiet" href="#reservations">查看已确认的预约</a>
+                </div>
+                <span class="status pending"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-circle-alert"/></svg> 部分成功</span>
+              </article>
+              <article class="record">
+                <div>
+                  <h3>账号 C · 12 月 13 日 <span class="number">20:15</span></h3>
+                  <p class="quiet">提交超时，正在查询学校记录</p>
+                </div>
+                <span class="status pending"><svg class="icon small-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="#ico-clock-3"/></svg> 待核对</span>
+              </article>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="footer quiet">SeatDesk 产品设计附录 · Windows 桌面版与可选插件侧栏</footer>
+</div>
+<!--
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+-->
+</body>
+</html>

@@ -79,7 +79,8 @@ def format_transfer_log(raw, modified_at=None):
     labels = {"complete": "完成", "partial": "部分完成", "skipped": "未执行/已跳过",
               "unavailable": "无法核对（未改动预约）", "error": "失败"}
     modes = {"cancel_source": "账号2已成功，账号1也约满：只取消账号2",
-             "transfer": "账号2约满：取消账号1部分记录后，把账号2的预约转给账号1",
+             "transfer": "账号2约满：先取消账号1的记录，再把账号2的预约转给账号1",
+             "fill_gaps": "账号1有空缺：把账号2对应时段的预约补给账号1",
              "none": "无需操作"}
     lines = [heading, "",
              f"预约日期：{result.get('date') or '未知'}  ·  "
@@ -110,6 +111,13 @@ def format_transfer_log(raw, modified_at=None):
                   f"{item.get('seat') or '?'} 号座位 · "
                   f"{'已约回' if item.get('success') else '未能约回'}"
                   for item in restored]
+    cleanup = result.get("cleanup") or {}
+    if cleanup:
+        remaining = cleanup.get("remaining")
+        state = ("未能核对" if remaining is None else
+                 f"仍有 {remaining} 条预约未取消" if remaining else
+                 f"已取消 {len(cleanup.get('cancelled') or [])} 条剩余预约")
+        lines += ["", f"转预约后清空账号2：{state}"]
 
     def coverage_lines(key, title, empty_text):
         account = result.get(key) or {}
@@ -137,6 +145,16 @@ def format_transfer_log(raw, modified_at=None):
 
     coverage_lines("target", "账号1现持有", "没有预约")
     coverage_lines("source", "账号2现持有", "没有预约")
+    if "combined_missing" in result:
+        missing = result["combined_missing"]
+        combined = ("待核对" if missing is None else
+                    "、".join(f"{start}–{end}" for start, end in missing) or "无")
+        lines += ["", f"两账号合计仍缺：{combined}"]
+    pending_labels = {"cancel": "取消", "book": "接收", "restore": "约回"}
+    for item in result.get("pending_verification", []):
+        start, end = item["time"]
+        operation = pending_labels[item["operation"]]
+        lines.append(f"待核对：账号 {item['account']} · {start}–{end} · {operation}")
     wait_timeout = result.get("wait_timeout")
     if wait_timeout:
         lines += ["", "提示：等待其他账号定时任务结束超时（未完成："

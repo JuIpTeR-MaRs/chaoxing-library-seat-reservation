@@ -49,6 +49,7 @@ class ScheduledCaptureTests(unittest.TestCase):
 
                 with mock.patch.object(runner, "reserve", return_value=client), \
                      mock.patch.object(runner, "trace_http_timings"), \
+                     mock.patch.object(runner, "clock_offset", return_value=0.0), \
                      mock.patch.object(runner, "login_with_retry", return_value=(True, "")), \
                      mock.patch.object(runner, "reservation_fid_enc", return_value="fid"), \
                      mock.patch.object(runner, "current_reservations", side_effect=[[], [record]]), \

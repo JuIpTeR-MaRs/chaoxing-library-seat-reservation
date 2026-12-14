@@ -182,7 +182,8 @@ def submit_form(client, context, values):
 
 def book_with_accounts(client, config, account, settings, day, config_path):
     if str(settings["itemId"]) not in MULTI_IDS:
-        return client.book(settings, day)
+        with exclusive_file_lock(Path(config_path).parent / "pod-single.lock"):
+            return client.book(settings, day)
     pair = validate_team_config(config, account, settings)
     start, end, _ = validate_plan(settings)
     directory = Path(config_path).parent
@@ -238,22 +239,10 @@ def book_with_accounts(client, config, account, settings, day, config_path):
             stage("组队完成，申请表提交中")
             form = submit_form(leader, context, fields)
             stage("申请表已提交，预约提交中")
-            error = None
-            try:
-                leader.request("multiple/submit", leader.params(itemId=plan["itemId"], teamId=team["id"],
-                    cycleType=0, ua="pc", formsData=form["formData"], formUserId=form["formUserId"],
-                    aprvId="", aprvStatusTypeId=""), post=True)
-            except Exception as exc:
-                error = exc
-            import time
-            for delay in (0, 1, 2):
-                time.sleep(delay)
-                try:
-                    if leader.matching(plan["itemId"], target, slot["start"], slot["end"]):
-                        stage("预约成功，已核对")
-                        return f"多人舱预约成功（已核对，2 人）：{target} {slot['start']}–{slot['end']}。"
-                except Exception:
-                    pass
-            raise RuntimeError(f"多人舱提交后未能核实结果，请在学习通核对，勿重复提交。{(' 原因：'+str(error)) if error else ''}")
+            leader.submit_verified(leader.params(itemId=plan["itemId"], teamId=team["id"],
+                cycleType=0, ua="pc", formsData=form["formData"], formUserId=form["formUserId"],
+                aprvId="", aprvStatusTypeId=""), plan["itemId"], target, slot["start"], slot["end"])
+            stage("预约成功，已核对")
+            return f"多人舱预约成功（已核对，2 人）：{target} {slot['start']}–{slot['end']}。"
 
         return client.book(settings, day, team_booking=submit)
